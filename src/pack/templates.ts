@@ -1428,7 +1428,18 @@ export function generatePrePushHook(
 # removing only the directory left a registration pointing at nothing behind every failed
 # push. Only this hook's own worktree is named, never a prune, which would also drop the
 # registrations of the repo's other worktrees whose directories happen to be away.
-if command -v etymd >/dev/null 2>&1; then
+# The audit tool is resolved ONCE, here at hook scope, and anchored to an absolute path:
+# the audit runs with the materialised tree as its cwd, and a lookup by name from there
+# lets the tree under audit supply its own auditor — a relative PATH component resolves
+# differently once the cwd is the audited tree, so a tree that ships a self-clearing etymd
+# at its root would audit itself. Whatever command -v names is fixed against the checkout
+# before any cd can change what it resolves to.
+etymd_bin=$(command -v etymd 2>/dev/null) || etymd_bin=
+case $etymd_bin in
+  (/*) ;;
+  (*) [ -n "$etymd_bin" ] && etymd_bin="$PWD/$etymd_bin" ;;
+esac
+if [ -n "$etymd_bin" ]; then
   (
     audit_tmp=$(mktemp -d) || exit 1
     wt=""
@@ -1540,7 +1551,7 @@ if command -v etymd >/dev/null 2>&1; then
         && [ ! -e "$wt/node_modules" ] && [ ! -L "$wt/node_modules" ] \\
         && ln -s "$checkout_root/node_modules" "$wt/node_modules" || :
       echo "› etymd audit --no-ledger --fail-on ${failOn} (at $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip"), the pushed tip)"
-      if ! (cd "$wt" && run_gate etymd audit --no-ledger --fail-on ${failOn}); then
+      if ! (cd "$wt" && run_gate "$etymd_bin" audit --no-ledger --fail-on ${failOn}); then
         exit 1
       fi
       # The remove on the success path gets the shellcheck cleanup branch's own treatment:

@@ -2539,6 +2539,47 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     expect(log).toContain("audit-linked")
   })
 
+  it("PINNED: a tree-planted etymd cannot be its own auditor — the tool is resolved outside the audited tree", async () => {
+    // The audit runs with the materialised tree as its cwd, and the tool used to be invoked
+    // by name from there: with a relative component on PATH, the pushed tree's own root
+    // supplied the auditor, so a tree shipping a self-clearing etymd audited itself green.
+    // The tool is now captured once at hook scope — absolute, from the checkout — before
+    // any cd can change what a PATH lookup means.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await write("etymd", '#!/bin/sh\nprintf \'plant-ran %s\\n\' "$1" >> "$ETYMD_RECORD"\nexit 0\n')
+    await fs.chmod(path.join(dir, "etymd"), 0o755)
+    await commitAll("chore: script and a planted auditor")
+    await gates()
+    // The shape the fix names: the capture happens at hook scope and the audit invokes the
+    // captured path — never a by-name lookup that the audited tree could satisfy.
+    const hook = await prePush()
+    expect(hook).toContain("etymd_bin=$(command -v etymd 2>/dev/null) || etymd_bin=")
+    expect(hook).toContain('run_gate "$etymd_bin" audit --no-ledger --fail-on')
+    expect(hook).not.toContain("run_gate etymd audit")
+    // The pushing checkout no longer carries the plant at its root, so the hook-scope
+    // lookup finds the stand-in while the materialised tree's copy stays reachable only
+    // from inside that tree — exactly what a relative PATH component used to pick.
+    await fs.rm(path.join(dir, "etymd"))
+    const log = path.join(dir, "audit-paths.log")
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `.${path.delimiter}${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+      ETYMD_RECORD: log,
+    }
+    await auditStub()
+
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    expect(stdout).toContain("the pushed tip")
+    const body = await fs.readFile(log, "utf8")
+    // The plant never ran; the checkout-resolved stand-in audited the materialised tree.
+    expect(body).not.toContain("plant-ran")
+    expect(body).toContain("audit ")
+  })
+
   it("PINNED: a gap ON THE PUSHED BRANCH refuses the push even from a clean checkout", async () => {
     await baseRepo()
     await write("scripts/run", "#!/bin/sh\necho ok\n")
