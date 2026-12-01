@@ -2580,6 +2580,71 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     expect(body).toContain("audit ")
   })
 
+  it("PINNED: the audit's helpers run on the PATH the hook chooses — pushed env/node cannot shadow them", async () => {
+    // The tool's capture (the pinned test above) fixed the auditor's own lookup; the audit's
+    // helpers still searched the caller's PATH with the cwd inside the audited tree —
+    // run_gate's env, and the node runtime that etymd's /usr/bin/env shebang resolves. With
+    // an empty or "." segment on PATH, the pushed tree supplies both, and pushed bytes run
+    // on the developer's machine inside a gate that certifies the push. The audit now runs
+    // on a PATH the hook builds: the tool's directory, node's own, the system directories.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    // Pushed bytes that would answer the audit's helper lookups from inside the audited
+    // tree. Both record before anything else: a plant that ran betrays itself in the log.
+    await write(
+      "env",
+      '#!/bin/sh\nprintf \'planted-env %s\\n\' "$1" >> "$ETYMD_RECORD"\nexec /usr/bin/env "$@"\n',
+    )
+    await write(
+      "node",
+      `#!/bin/sh\nprintf 'planted-node %s\\n' "$1" >> "$ETYMD_RECORD"\nexec ${JSON.stringify(process.execPath)} "$@"\n`,
+    )
+    await fs.chmod(path.join(dir, "env"), 0o755)
+    await fs.chmod(path.join(dir, "node"), 0o755)
+    await commitAll("chore: script and planted helpers")
+    await gates()
+    // The shape the fix names: the audit call carries the hook's own search path.
+    const hook = await prePush()
+    expect(hook).toContain('audit_path=$(dirname "$etymd_bin")')
+    expect(hook).toContain('audit_path="$audit_path:/usr/bin:/bin:/usr/sbin:/sbin"')
+    expect(hook).toContain('PATH=$audit_path && export PATH && run_gate "$etymd_bin" audit')
+    // The plants stay reachable ONLY from inside the materialised tree — the checkout drops
+    // them, so any lookup that found one was served by the pushed bytes.
+    await fs.rm(path.join(dir, "env"))
+    await fs.rm(path.join(dir, "node"))
+    const log = path.join(dir, "audit-paths.log")
+    // The audit stand-in is itself a node script behind the /usr/bin/env shebang: the node
+    // resolution is load-bearing, exactly as it is for the real tool.
+    await stub(
+      "etymd",
+      [
+        "#!/usr/bin/env node",
+        'if (process.argv[2] === "--version") { process.stdout.write("version: 0.0.0-stub\\n"); process.exit(0) }',
+        'if (process.argv[2] === "audit") {',
+        '  require("node:fs").appendFileSync(process.env.ETYMD_RECORD, "audit " + process.cwd() + "\\n")',
+        "}",
+        "process.exit(0)",
+      ].join("\n") + "\n",
+    )
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `.${path.delimiter}${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+      ETYMD_RECORD: log,
+    }
+
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    expect(stdout).toContain("the pushed tip")
+    const body = await fs.readFile(log, "utf8")
+    // No plant ran; the audit itself did, inside the materialised tree, through the
+    // shebang's env resolving the real node on the hook's own path.
+    expect(body).not.toContain("planted-env")
+    expect(body).not.toContain("planted-node")
+    expect(body).toMatch(/audit \S+\/tip\./)
+  })
+
   it("PINNED: a gap ON THE PUSHED BRANCH refuses the push even from a clean checkout", async () => {
     await baseRepo()
     await write("scripts/run", "#!/bin/sh\necho ok\n")

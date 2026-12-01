@@ -575,6 +575,28 @@ case $etymd_bin in
   (*) [ -n "$etymd_bin" ] && etymd_bin="$PWD/$etymd_bin" ;;
 esac
 if [ -n "$etymd_bin" ]; then
+  # The tool is not the only lookup that happens with the cwd inside the audited tree:
+  # run_gate's env, and the node runtime that etymd's /usr/bin/env shebang resolves, search
+  # PATH there too, and the caller's PATH may carry an empty segment, "." or a relative
+  # entry — each of which means the audited tree once the cd lands. So the audit runs on a
+  # PATH this hook chooses — trusted locations only, never the caller's: the resolved
+  # tool's directory, node's own directory when it lives elsewhere (resolved like
+  # etymd_bin: a relative result is anchored to this checkout's cwd), then the system
+  # directories. Every entry is absolute by construction, and no pushed executable — env,
+  # node, git, whatever the audit or its helpers spawn — is ever on the audit's search
+  # path at all.
+  audit_path=$(dirname "$etymd_bin")
+  node_bin=$(command -v node 2>/dev/null) || node_bin=
+  node_dir=
+  case $node_bin in
+    (/*) node_dir=$(dirname "$node_bin") ;;
+    (?*) node_dir="$PWD/$(dirname "$node_bin")" ;;
+  esac
+  case :$audit_path: in
+    (*":$node_dir:"*) ;;
+    (*) audit_path="$audit_path${node_dir:+:$node_dir}" ;;
+  esac
+  audit_path="$audit_path:/usr/bin:/bin:/usr/sbin:/sbin"
   (
     audit_tmp=$(mktemp -d) || exit 1
     wt=""
@@ -686,7 +708,7 @@ if [ -n "$etymd_bin" ]; then
         && [ ! -e "$wt/node_modules" ] && [ ! -L "$wt/node_modules" ] \
         && ln -s "$checkout_root/node_modules" "$wt/node_modules" || :
       echo "› etymd audit --no-ledger --fail-on risk (at $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip"), the pushed tip)"
-      if ! (cd "$wt" && run_gate "$etymd_bin" audit --no-ledger --fail-on risk); then
+      if ! (cd "$wt" && PATH=$audit_path && export PATH && run_gate "$etymd_bin" audit --no-ledger --fail-on risk); then
         exit 1
       fi
       # The remove on the success path gets the shellcheck cleanup branch's own treatment:
@@ -724,4 +746,4 @@ fi
 [ "${manual_run:-0}" -eq 1 ] && echo "› manual run: no refs arrived on stdin — the shellcheck and audit gates checked nothing; this exit 0 carries no verdict"
 
 exit 0
-# etymd:generated pack-v39 a045bc011cba28c7
+# etymd:generated pack-v40 b8e20eebe7c1d3a8
