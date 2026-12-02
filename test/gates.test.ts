@@ -2645,6 +2645,120 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     expect(body).toMatch(/audit \S+\/tip\./)
   })
 
+  it("PINNED: a ':' in the auditor's resolved directory refuses the push instead of splitting PATH", async () => {
+    // The delimiter reaches the audit's search path through the ANCHOR: command -v answers a
+    // relative path whenever the caller's PATH carries a relative entry, the hook anchors it
+    // against $PWD, and a checkout whose own name contains ':' bakes the delimiter into the
+    // absolute result. PATH then splits the "trusted" entry in two — and the tail is RELATIVE,
+    // resolving against the materialised tree once the audit's cd lands: a tree shipping
+    // trusted-bin/env receives run_gate's invocation, executing pushed bytes inside the gate
+    // that certifies the push. The hook refuses, naming the directory an operator can rename.
+    const colonRepo = path.join(dir, "co:.")
+    await fs.mkdir(colonRepo)
+    await pExecFile("git", ["init", "-q"], { cwd: colonRepo })
+    await fs.writeFile(
+      path.join(colonRepo, "package.json"),
+      JSON.stringify({ name: "demo", private: true }) + "\n",
+    )
+    await fs.writeFile(path.join(colonRepo, "AGENTS.md"), "# AGENTS.md\n")
+    await pExecFile("git", ["add", "."], { cwd: colonRepo })
+    await pExecFile("git", ["commit", "-q", "-m", "chore: base"], { cwd: colonRepo, env: GIT_ENV })
+    await fs.mkdir(path.join(colonRepo, "scripts"), { recursive: true })
+    await fs.writeFile(path.join(colonRepo, "scripts", "run"), "#!/bin/sh\necho ok\n")
+    await pExecFile("git", ["add", "."], { cwd: colonRepo })
+    await pExecFile("git", ["commit", "-q", "-m", "chore: script"], {
+      cwd: colonRepo,
+      env: GIT_ENV,
+    })
+    await pExecFile("node", [CLI, "gates", "-y"], { cwd: colonRepo })
+    await fs.mkdir(path.join(colonRepo, "trusted-bin"))
+    // The stub records before anything else: an auditor that ran betrays itself in the log.
+    await fs.writeFile(
+      path.join(colonRepo, "trusted-bin", "etymd"),
+      "#!/bin/sh\nprintf 'ran\\n' >> \"$ETYMD_RECORD\"\nexit 0\n",
+    )
+    await fs.chmod(path.join(colonRepo, "trusted-bin", "etymd"), 0o755)
+    const log = path.join(dir, "audit-colon.log")
+    const head = (await pExecFile("git", ["rev-parse", "HEAD"], { cwd: colonRepo })).stdout.trim()
+    const base = (await pExecFile("git", ["rev-parse", "HEAD~1"], { cwd: colonRepo })).stdout.trim()
+    const refsFile = path.join(dir, ".pushed-refs-colon")
+    await fs.writeFile(refsFile, update("main", head, base) + "\n", "utf8")
+
+    const err = await pExecFile("sh", ["-c", '".githooks/pre-push" < "$1"', "sh", refsFile], {
+      cwd: colonRepo,
+      env: {
+        ...process.env,
+        PATH: `trusted-bin${path.delimiter}${process.env.PATH}`,
+        ETYMD_RECORD: log,
+      },
+    }).then(
+      () => undefined,
+      (e) => e,
+    )
+    expect(err?.code).toBe(1)
+    expect(err?.stderr).toContain("contains ':'")
+    expect(err?.stderr).toContain("co:./trusted-bin")
+    // The refusal happened at PATH construction: no tip was materialised, nothing audited.
+    expect(err?.stdout).not.toContain("the pushed tip")
+    await expect(fs.readFile(log, "utf8")).rejects.toThrow()
+  })
+
+  it("PINNED: a ':' in node's resolved directory refuses the push the same way", async () => {
+    // The node half of the construction can be poisoned alone: the tool resolves from an
+    // absolute, clean entry while node answers from a relative one anchored into the
+    // colon-bearing checkout. The audit's shebang helpers would then search a split entry,
+    // so this branch refuses too — the guarantee is per directory, not per construction.
+    const colonRepo = path.join(dir, "co:.")
+    await fs.mkdir(colonRepo)
+    await pExecFile("git", ["init", "-q"], { cwd: colonRepo })
+    await fs.writeFile(
+      path.join(colonRepo, "package.json"),
+      JSON.stringify({ name: "demo", private: true }) + "\n",
+    )
+    await fs.writeFile(path.join(colonRepo, "AGENTS.md"), "# AGENTS.md\n")
+    await pExecFile("git", ["add", "."], { cwd: colonRepo })
+    await pExecFile("git", ["commit", "-q", "-m", "chore: base"], { cwd: colonRepo, env: GIT_ENV })
+    await fs.mkdir(path.join(colonRepo, "scripts"), { recursive: true })
+    await fs.writeFile(path.join(colonRepo, "scripts", "run"), "#!/bin/sh\necho ok\n")
+    await pExecFile("git", ["add", "."], { cwd: colonRepo })
+    await pExecFile("git", ["commit", "-q", "-m", "chore: script"], {
+      cwd: colonRepo,
+      env: GIT_ENV,
+    })
+    await pExecFile("node", [CLI, "gates", "-y"], { cwd: colonRepo })
+    await fs.mkdir(path.join(colonRepo, "trusted-bin"))
+    await fs.writeFile(
+      path.join(colonRepo, "trusted-bin", "node"),
+      "#!/bin/sh\nprintf 'node-ran\\n' >> \"$ETYMD_RECORD\"\nexit 0\n",
+    )
+    await fs.chmod(path.join(colonRepo, "trusted-bin", "node"), 0o755)
+    // The auditor itself stays clean and absolute — its stub lives OUTSIDE the colon checkout,
+    // at the fixture root — so only node resolves through the colon-bearing directory.
+    await stub("etymd", "#!/bin/sh\nexit 0\n")
+    const log = path.join(dir, "audit-colon-node.log")
+    const head = (await pExecFile("git", ["rev-parse", "HEAD"], { cwd: colonRepo })).stdout.trim()
+    const base = (await pExecFile("git", ["rev-parse", "HEAD~1"], { cwd: colonRepo })).stdout.trim()
+    const refsFile = path.join(dir, ".pushed-refs-colon-node")
+    await fs.writeFile(refsFile, update("main", head, base) + "\n", "utf8")
+
+    const err = await pExecFile("sh", ["-c", '".githooks/pre-push" < "$1"', "sh", refsFile], {
+      cwd: colonRepo,
+      env: {
+        ...process.env,
+        PATH: `trusted-bin${path.delimiter}${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+        ETYMD_RECORD: log,
+      },
+    }).then(
+      () => undefined,
+      (e) => e,
+    )
+    expect(err?.code).toBe(1)
+    expect(err?.stderr).toContain("node's directory")
+    expect(err?.stderr).toContain("contains ':'")
+    expect(err?.stdout).not.toContain("the pushed tip")
+    await expect(fs.readFile(log, "utf8")).rejects.toThrow()
+  })
+
   it("PINNED: a gap ON THE PUSHED BRANCH refuses the push even from a clean checkout", async () => {
     await baseRepo()
     await write("scripts/run", "#!/bin/sh\necho ok\n")

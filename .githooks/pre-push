@@ -584,13 +584,30 @@ if [ -n "$etymd_bin" ]; then
   # etymd_bin: a relative result is anchored to this checkout's cwd), then the system
   # directories. Every entry is absolute by construction, and no pushed executable — env,
   # node, git, whatever the audit or its helpers spawn — is ever on the audit's search
-  # path at all.
+  # path at all. Absoluteness alone is not the guarantee: a directory that itself contains
+  # ':' cannot be ONE entry — PATH splits it at the delimiter, and the tail of a
+  # colon-bearing absolute directory is a RELATIVE entry, resolving against the audited
+  # tree once the audit's cd lands, so a tree shipping that tail's env or node receives
+  # the very lookups this construction exists to keep off pushed bytes. Such a directory
+  # is refused below, naming it, rather than the audit running exposed.
   audit_path=$(dirname "$etymd_bin")
   node_bin=$(command -v node 2>/dev/null) || node_bin=
   node_dir=
   case $node_bin in
     (/*) node_dir=$(dirname "$node_bin") ;;
     (?*) node_dir="$PWD/$(dirname "$node_bin")" ;;
+  esac
+  case $audit_path in
+    (*:*)
+      echo "✗ etymd audit: the audit tool's directory ($audit_path) contains ':' — PATH would split it into a relative entry and the pushed tree could supply the audit's helpers; refusing the push. Rename or move that directory and push again" >&2
+      exit 1
+      ;;
+  esac
+  case $node_dir in
+    (*:*)
+      echo "✗ etymd audit: node's directory ($node_dir) contains ':' — PATH would split it into a relative entry and the pushed tree could supply the audit's helpers; refusing the push. Rename or move that directory and push again" >&2
+      exit 1
+      ;;
   esac
   case :$audit_path: in
     (*":$node_dir:"*) ;;
@@ -746,4 +763,4 @@ fi
 [ "${manual_run:-0}" -eq 1 ] && echo "› manual run: no refs arrived on stdin — the shellcheck and audit gates checked nothing; this exit 0 carries no verdict"
 
 exit 0
-# etymd:generated pack-v40 b8e20eebe7c1d3a8
+# etymd:generated pack-v41 905c04e2747072f9
