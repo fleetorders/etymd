@@ -2900,7 +2900,12 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
         input: content,
         encoding: "utf8",
       }).stdout?.trim() ?? ""
+    // Each forge starts from the SAME clean script tree: the shapes share names (foo as a
+    // directory in one, as a file in another), and git refuses an index holding a path as
+    // both — a leftover from an earlier forge would fail the next one's update-index.
+    const forgeBase = await revParse("HEAD")
     const forge = async (entries: string[]) => {
+      await pExecFile("git", ["read-tree", forgeBase], { cwd: dir, env: gitEnv })
       for (const entry of entries)
         await pExecFile("git", ["update-index", "--add", "--cacheinfo", entry], {
           cwd: dir,
@@ -2930,6 +2935,30 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
       code: 1,
       stderr: expect.stringContaining("collides with an already-materialised destination"),
     })
+    // The link-plus-file collapse: a symlink named Foo whose target is a real file OUTSIDE
+    // the tree, and a regular blob at foo. The link materialises first (uppercase sorts
+    // first), so foo's redirection would open THROUGH it and truncate the target. The
+    // destination check reads the filesystem, and a case-insensitive one answers for the
+    // variant name: -e follows the link when the target exists, -L catches it dangling —
+    // the second record must be refused, and the target must keep both its bytes and its
+    // mtime.
+    const sentinel = path.join(dir, "sentinel-file")
+    await fs.writeFile(sentinel, "untouched\n")
+    const before = await fs.stat(sentinel)
+    const linkToSentinel = await blob(sentinel)
+    const body = await blob("innocent\n")
+    pushed = await forge([`120000,${linkToSentinel},Foo`, `100644,${body},foo`])
+    const refusal = await runPrePush(env, update("main", pushed.head, pushed.base)).then(
+      () => {
+        throw new Error("expected the case-colliding materialisation to refuse the push")
+      },
+      (error) => error,
+    )
+    expect(refusal.code).toBe(1)
+    expect(refusal.stderr).toContain("collides with an already-materialised destination")
+    const after = await fs.stat(sentinel)
+    expect(await fs.readFile(sentinel, "utf8")).toBe("untouched\n")
+    expect(after.mtimeMs).toBe(before.mtimeMs)
   })
 
   it("PINNED: a failed materialisation prints git's own reason, not a bare refusal", async () => {
