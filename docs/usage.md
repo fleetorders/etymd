@@ -4,7 +4,7 @@ A deeper walkthrough than the README. Every command is read-only unless it says 
 writes are: the `.etymd` cache/baseline/ledger, the files you approve in `init`/`gates`, the
 briefing `brief` emits, the brief `premise` writes where `.etymd/` already exists, and the
 decision blocks `audit --fix` moves into id order. Probing a repo that never opted in
-(`audit --no-ledger`) leaves zero trace.
+(`audit --no-ledger --read-only-root`) leaves zero trace.
 
 ## Global options
 
@@ -33,7 +33,9 @@ Findings reconcile against the **committed ledger**: the diff shows new / still-
 `--truth`) never marks unexamined findings resolved.
 
 Flags: `--lens <id>` · `--truth` (doctor subset) · `--json` (machine-stable) · `--no-ledger`
-(read-only) · `--fix` (apply the mechanical fixes etymd owns: a decisions file whose `## D-NNN`
+(skip the ledger write) · `--read-only-root` (write nothing into the audited tree, not even the
+scan cache where `.etymd` exists — the flag a throwaway checkout wants) ·
+`--fix` (apply the mechanical fixes etymd owns: a decisions file whose `## D-NNN`
 blocks landed out of append order is rewritten with whole blocks moved into id order — no word
 and no id changed, each move reported; the audit then re-runs on the fixed files. A non-decision
 `##` section between D-entries makes the reorder refuse and say why) ·

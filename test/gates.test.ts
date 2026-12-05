@@ -2555,7 +2555,7 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     // captured path — never a by-name lookup that the audited tree could satisfy.
     const hook = await prePush()
     expect(hook).toContain("etymd_bin=$(command -v etymd 2>/dev/null) || etymd_bin=")
-    expect(hook).toContain('run_gate "$etymd_bin" audit --no-ledger --fail-on')
+    expect(hook).toContain('run_gate "$etymd_bin" audit --no-ledger --read-only-root --fail-on')
     expect(hook).not.toContain("run_gate etymd audit")
     // The pushing checkout no longer carries the plant at its root, so the hook-scope
     // lookup finds the stand-in while the materialised tree's copy stays reachable only
@@ -2578,6 +2578,40 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     // The plant never ran; the checkout-resolved stand-in audited the materialised tree.
     expect(body).not.toContain("plant-ran")
     expect(body).toContain("audit ")
+  })
+
+  it("PINNED: the audit invocation runs read-only — the materialised tree is written into by nothing", async () => {
+    // --no-ledger spares the LEDGER, not the scan cache, and the engine writes that cache
+    // wherever a .etymd entry exists — in a materialised tree that entry can be a tracked
+    // SYMLINK carrying the write outside the tree this gate built, onto files the developer
+    // owns. The invocation passes the engine's read-only-root contract; the engine side of
+    // the promise is pinned in engine.test.ts ("a read-only root is never written").
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    const log = path.join(dir, "audit-ror.log")
+    await stub(
+      "etymd",
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then printf "version: 0.0.0-stub\\n"; exit 0; fi',
+        'printf \'%s\\n\' "$*" >> "$ETYMD_RECORD"',
+        "exit 0",
+      ].join("\n") + "\n",
+    )
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+      ETYMD_RECORD: log,
+    }
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    expect(stdout).toContain("the pushed tip")
+    const body = await fs.readFile(log, "utf8")
+    expect(body).toContain("--no-ledger --read-only-root --fail-on")
   })
 
   it("PINNED: the audit's helpers run on the PATH the hook chooses — pushed env/node cannot shadow them", async () => {

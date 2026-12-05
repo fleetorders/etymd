@@ -549,4 +549,17 @@ describe("state-freshness — id order and audit --fix", () => {
     const report = await stateFreshnessLens.run(await ctx())
     expect(report.findings.filter((f) => f.id.includes("/id-order:"))).toEqual([])
   })
+
+  it("PINNED: audit --fix refuses a read-only root instead of silently skipping the fixes", async () => {
+    // The two flags contradict: --fix writes into the audited tree, --read-only-root promises
+    // nothing is written into it. A silent skip would report a fix that never landed.
+    await gitAt(null, ["init", "-q"])
+    await write("DECISIONS.md", `# Decisions\n\n${block(501, "x")}${block(500, "y")}`)
+    await expect(runAuditCommand({ cwd: dir, fix: true, readOnlyRoot: true })).rejects.toThrow(
+      /--fix writes into the audited tree/,
+    )
+    expect(await fs.readFile(path.join(dir, "DECISIONS.md"), "utf8")).toBe(
+      `# Decisions\n\n${block(501, "x")}${block(500, "y")}`,
+    )
+  })
 })

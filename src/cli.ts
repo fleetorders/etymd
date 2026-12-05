@@ -46,6 +46,10 @@ program
   )
   .option("--no-ledger", "read-only: do not persist the reconciled ledger")
   .option(
+    "--read-only-root",
+    "write nothing into the audited tree — not the ledger, not even the scan cache where .etymd already exists (the pre-push gate audits a throwaway materialised tip this way)",
+  )
+  .option(
     "--fix",
     "apply the mechanical fixes etymd owns (decision blocks into id order, whole blocks moved) before reporting; the audit re-runs on the fixed files",
   )
@@ -66,6 +70,7 @@ program
         truth: opts.truth,
         lens: opts.lens,
         noLedger: !opts.ledger,
+        readOnlyRoot: opts.readOnlyRoot,
         fix: opts.fix,
         failOn: opts.failOn,
         upstream: opts.upstream,

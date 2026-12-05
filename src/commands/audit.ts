@@ -22,6 +22,10 @@ export interface AuditOptions {
   lens?: string
   /** Do not persist the reconciled ledger (read-only report). */
   noLedger?: boolean
+  /** Write nothing into the audited tree — not the ledger, not the scan cache even where
+   * `.etymd` exists there. The engine's contract for auditing a tree this run does not own
+   * (the pre-push gate's materialised tip, the fleet's guarded worktrees). */
+  readOnlyRoot?: boolean
   /** Exit non-zero when a finding at (or above) this tier exists — the CI gate. */
   failOn?: string
   /** This fork's upstream remote name — see `AuditOptions.upstreamRemote` in the engine. */
@@ -76,6 +80,11 @@ async function applyMechanicalFixes(
 export async function run(opts: AuditOptions): Promise<void> {
   // Validate the gate tier BEFORE the audit runs — a typo must never report success.
   const failOn = opts.failOn === undefined ? undefined : parseFailOnTier(opts.failOn)
+  if (opts.fix && opts.readOnlyRoot) {
+    // --fix writes into the audited tree by design; the two flags contradict, and a silent
+    // skip would report a fix that never landed. Refuse loudly instead.
+    throw new Error("--fix writes into the audited tree and cannot run with --read-only-root")
+  }
   if (opts.fix) {
     const notes = await applyMechanicalFixes(opts.cwd, {
       kind: opts.truth ? "truth" : undefined,
@@ -94,6 +103,7 @@ export async function run(opts: AuditOptions): Promise<void> {
     kind: opts.truth ? "truth" : undefined,
     lensIds: opts.lens ? [opts.lens] : undefined,
     persistLedger: !opts.noLedger,
+    readOnlyRoot: opts.readOnlyRoot,
     upstreamRemote: opts.upstream,
   })
 

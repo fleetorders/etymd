@@ -14,6 +14,7 @@ import {
 import { scanProject } from "../src/core/scan.js"
 import { git } from "../src/core/util.js"
 import { run as runInit } from "../src/commands/init.js"
+import { runAudit } from "../src/engine/run.js"
 import { rankFindings, type Finding } from "../src/engine/finding.js"
 import { instructionTruthLens } from "../src/lenses/instruction-truth/lens.js"
 import {
@@ -271,5 +272,39 @@ describe("the committed baseline carries no machine path", () => {
     const facts = await scanProject(dir)
     const report = await instructionTruthLens.run({ root: dir, facts, profile: "solo", baseline })
     expect(report.disclosures.some((d) => d.includes("absolute machine path"))).toBe(false)
+  })
+})
+
+describe("a read-only root is never written, even through a symlinked .etymd", () => {
+  let dir: string
+  let outside: string
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), "etymd-ror-"))
+    outside = await fs.mkdtemp(path.join(os.tmpdir(), "etymd-ror-out-"))
+    await fs.writeFile(
+      path.join(dir, "package.json"),
+      JSON.stringify({ name: "scratched", private: true }),
+      "utf8",
+    )
+    // The entry that turns a cache write into an escape: .etymd exists (so the engine's
+    // cache condition fires under --no-ledger) but points outside the audited root.
+    await fs.symlink(outside, path.join(dir, ".etymd"))
+  })
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true })
+    await fs.rm(outside, { recursive: true, force: true })
+  })
+
+  it("PINNED: --no-ledger alone still writes the scan cache through the symlink — the hazard this contract exists for", async () => {
+    // Documents the uncovered behavior, not a promise: --no-ledger spares the LEDGER, and the
+    // cache write follows the entry wherever it points. This arm is the falsifier for the
+    // next: the same run with readOnlyRoot must leave the target empty.
+    await runAudit(dir, { persistLedger: false })
+    await fs.access(path.join(outside, "cache", "facts.json"))
+  })
+
+  it("PINNED: readOnlyRoot writes nothing — the target of the link gains no file", async () => {
+    await runAudit(dir, { persistLedger: false, readOnlyRoot: true })
+    expect(await fs.readdir(outside)).toEqual([])
   })
 })

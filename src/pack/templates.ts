@@ -1589,8 +1589,14 @@ if [ -n "$etymd_bin" ]; then
         && [ -d "$checkout_root/node_modules" ] \\
         && [ ! -e "$wt/node_modules" ] && [ ! -L "$wt/node_modules" ] \\
         && ln -s "$checkout_root/node_modules" "$wt/node_modules" || :
-      echo "› etymd audit --no-ledger --fail-on ${failOn} (at $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip"), the pushed tip)"
-      if ! (cd "$wt" && PATH=$audit_path && export PATH && run_gate "$etymd_bin" audit --no-ledger --fail-on ${failOn}); then
+      # --read-only-root: --no-ledger spares the LEDGER, not the scan cache — the engine
+      # still writes .etymd/cache/facts.json wherever a .etymd entry exists, and in a
+      # materialised tree that entry can be a tracked SYMLINK carrying the write outside
+      # the tree this gate built, onto files the developer owns. The tree is throwaway:
+      # nothing legitimate is ever written into it, so the audit runs under the engine's
+      # read-only-root contract (the same one the fleet's guarded worktrees use).
+      echo "› etymd audit --no-ledger --read-only-root --fail-on ${failOn} (at $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip"), the pushed tip)"
+      if ! (cd "$wt" && PATH=$audit_path && export PATH && run_gate "$etymd_bin" audit --no-ledger --read-only-root --fail-on ${failOn}); then
         exit 1
       fi
       # The remove on the success path gets the shellcheck cleanup branch's own treatment:
