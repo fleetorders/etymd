@@ -13,12 +13,12 @@ decision blocks `audit --fix` moves into id order. Probing a repo that never opt
 
 ## The `.etymd` directory — two lifecycles
 
-| Path                   | Lifecycle                            | Role                                                                       |
-| ---------------------- | ------------------------------------ | -------------------------------------------------------------------------- |
-| `.etymd/cache/`        | **gitignored** (init adds the entry) | transient scan cache, re-derivable                                         |
-| `.etymd/baseline.json` | **committed**                        | the approved reckoning drift is measured against                           |
-| `.etymd/ledger.json`   | **committed**                        | the findings memory: statuses, diffs, dismissals                           |
-| `.etymd/config.json`   | **committed**, optional              | audit scope (include/exclude) + context budgets, see docs/configuration.md |
+| Path                   | Lifecycle                            | Role                                                                                                                     |
+| ---------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| `.etymd/cache/`        | **gitignored** (init adds the entry) | transient scan cache, re-derivable                                                                                       |
+| `.etymd/baseline.json` | **committed**                        | the approved reckoning drift is measured against                                                                         |
+| `.etymd/ledger.json`   | **committed**                        | the findings memory: statuses, diffs, dismissals — self-describing (`format` names the row grammar and the closing rule) |
+| `.etymd/config.json`   | **committed**, optional              | audit scope (include/exclude) + context budgets, see docs/configuration.md                                               |
 
 ## `etymd audit` — the command
 
@@ -30,7 +30,10 @@ what could not run and why, plus honesty disclosures (unreadable org-template CI
 
 Findings reconcile against the **committed ledger**: the diff shows new / still-open / resolved /
 **regressed**, and a finding dismissed with a reason never resurfaces. A partial run (`--lens`,
-`--truth`) never marks unexamined findings resolved.
+`--truth`) never marks unexamined findings resolved. Every write stamps a `format`
+self-description into the file — schema version, id grammar, tier vocabulary, and the closing
+rule (a row is `done` when a re-run no longer observes its claim) — so a repo that commits the
+ledger needs no beside-it README to explain it.
 
 Flags: `--lens <id>` · `--truth` (doctor subset) · `--json` (machine-stable) · `--no-ledger`
 (skip the ledger write) · `--read-only-root` (write nothing into the audited tree, not even the

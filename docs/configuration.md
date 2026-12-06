@@ -1,11 +1,11 @@
 # The files Etymd keeps, and the config file
 
-| Path                   | Lifecycle     | Role                                             |
-| ---------------------- | ------------- | ------------------------------------------------ |
-| `.etymd/baseline.json` | **committed** | the approved reckoning drift is measured against |
-| `.etymd/ledger.json`   | **committed** | the findings memory: statuses, diffs, dismissals |
-| `.etymd/config.json`   | **committed** | optional: audit scope + context budgets          |
-| `.etymd/cache/`        | gitignored    | transient scan cache                             |
+| Path                   | Lifecycle     | Role                                                                                                                     |
+| ---------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `.etymd/baseline.json` | **committed** | the approved reckoning drift is measured against                                                                         |
+| `.etymd/ledger.json`   | **committed** | the findings memory: statuses, diffs, dismissals — self-describing (`format` names the row grammar and the closing rule) |
+| `.etymd/config.json`   | **committed** | optional: audit scope + context budgets                                                                                  |
+| `.etymd/cache/`        | gitignored    | transient scan cache                                                                                                     |
 
 The committed files are written to be publishable: the baseline records `"."` as its scan root,
 never your absolute machine path. Only the gitignored cache keeps the real one.

@@ -25,8 +25,38 @@ export interface LedgerEntry {
   lastSeen: string
 }
 
+/**
+ * The self-description the materialiser stamps into every `ledger.json` it writes, so the
+ * committed file explains itself: what a row asserts, the id grammar, the tier vocabulary,
+ * and what closing a row requires. A repo that commits the ledger then needs no hand-written
+ * beside-it README — the README's content is derivable from the file's own bytes.
+ */
+export interface LedgerFormat {
+  /** What this file is, what writes it, and what sits beside it. */
+  file: string
+  /** The id grammar and the fields every row carries. */
+  row: string
+  /** The vocabulary a row's `tier` draws from. */
+  tier: string
+  /** The vocabulary a row's `status` draws from. */
+  status: string
+  /** How rows close and reopen — the reconciliation rule, not a human action. */
+  lifecycle: string
+}
+
+export const LEDGER_FORMAT: LedgerFormat = {
+  file: "Findings memory of the etymd audit for this repo (schema version 1): statuses, diffs, dismissals. Written and refreshed by every full `etymd audit` run of this repo. The cache/ directory beside this file is disposable.",
+  row: "Each entry: id `<lens>/<class>:<file>[:<detail>]` names the finding's lens, class, and the file it came from; tier is the finding's class; claim is the one-sentence assertion; checkedAgainst lists the records the claim was last checked against; firstSeen/lastSeen bracket the observations; reason carries a human's dismissal note when set.",
+  tier: "risk = the repo asserts something false; gap = a record or check that should exist does not; polish = an improvement opinion.",
+  status: "open | done | regressed | accepted | dismissed.",
+  lifecycle:
+    "A row moves to done when a re-run no longer observes its claim against the current tree; a done row whose claim reappears becomes regressed; accepted and dismissed are human calls (`etymd accept` / `etymd dismiss`) and are kept as-is.",
+}
+
 export interface Ledger {
   version: 1
+  /** Stamped by the materialiser on every write; absent only in files older than the stamp. */
+  format?: LedgerFormat
   entries: LedgerEntry[]
 }
 
@@ -55,7 +85,12 @@ export async function readLedger(root: string): Promise<Ledger> {
 export async function writeLedger(root: string, ledger: Ledger): Promise<void> {
   const target = ledgerPath(root)
   await fs.mkdir(path.dirname(target), { recursive: true })
-  await fs.writeFile(target, JSON.stringify(ledger, null, 2) + "\n", "utf8")
+  // The stamp is refreshed, never preserved: the file must describe the grammar THIS run
+  // writes, not the one that last touched it. It sits before `entries` so a fresh reader
+  // meets the legend before the rows it explains.
+  const { version, entries, ...rest } = ledger
+  const stamped: Ledger = { version, ...rest, format: LEDGER_FORMAT, entries }
+  await fs.writeFile(target, JSON.stringify(stamped, null, 2) + "\n", "utf8")
 }
 
 /** A finding id names the file it came from: `<lens>/<class>:<file>[:<detail>]`. */

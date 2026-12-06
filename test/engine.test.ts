@@ -21,6 +21,7 @@ import {
   reconcileLedger,
   resolveEntry,
   visibleFindings,
+  writeLedger,
   type Ledger,
 } from "../src/engine/ledger.js"
 
@@ -329,5 +330,67 @@ describe("a read-only root is never written, even through a symlinked .etymd", (
   it("PINNED: readOnlyRoot writes nothing — the target of the link gains no file", async () => {
     await runAudit(dir, { persistLedger: false, readOnlyRoot: true })
     expect(await fs.readdir(outside)).toEqual([])
+  })
+})
+
+describe("the written ledger describes its own format", () => {
+  let dir: string
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), "etymd-fmt-"))
+    await fs.writeFile(
+      path.join(dir, "package.json"),
+      JSON.stringify({ name: "stamped", private: true }),
+      "utf8",
+    )
+  })
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true })
+  })
+
+  it("a fresh audit run writes a ledger.json whose own bytes name the grammar and the closing rule", async () => {
+    await runAudit(dir) // full run: every lens, no filters — the only run that persists
+    const raw = await fs.readFile(path.join(dir, ".etymd", "ledger.json"), "utf8")
+    // The legend precedes the rows it explains, so a fresh reader cannot miss it.
+    expect(raw.indexOf('"format"')).toBeLessThan(raw.indexOf('"entries"'))
+    const stamp = JSON.parse(raw).format
+    // What a hand-written beside-it README had to carry: what the file is, the row shape,
+    // the vocabularies, and what closing a row requires — derivable from the file alone.
+    expect(stamp.file).toMatch(/etymd audit/)
+    expect(stamp.file).toMatch(/schema version 1/)
+    expect(stamp.file).toMatch(/cache\//)
+    expect(stamp.row).toMatch(/<lens>\/<class>:<file>/)
+    expect(stamp.row).toMatch(/checkedAgainst/)
+    expect(stamp.tier).toContain("risk")
+    expect(stamp.tier).toContain("gap")
+    expect(stamp.tier).toContain("polish")
+    expect(stamp.status).toContain("open")
+    expect(stamp.status).toContain("regressed")
+    expect(stamp.lifecycle).toMatch(/done/)
+    expect(stamp.lifecycle).toMatch(/regressed/)
+  })
+
+  it("a stale or foreign format stamp is refreshed, not preserved", async () => {
+    await fs.mkdir(path.join(dir, ".etymd"), { recursive: true })
+    // Written the way a pre-stamp or hand-edited file looks: a format field that no
+    // longer describes the grammar this run writes.
+    await fs.writeFile(
+      path.join(dir, ".etymd", "ledger.json"),
+      JSON.stringify({ version: 1, format: { file: "hand-written note" }, entries: [] }),
+      "utf8",
+    )
+    await runAudit(dir)
+    const stamp = JSON.parse(
+      await fs.readFile(path.join(dir, ".etymd", "ledger.json"), "utf8"),
+    ).format
+    expect(stamp.file).not.toBe("hand-written note")
+    expect(stamp.row).toMatch(/<lens>\/<class>:<file>/)
+  })
+
+  it("writeLedger alone stamps, so every write path carries it", async () => {
+    const { ledger } = reconcileLedger({ version: 1, entries: [] }, [f("l/a")], "2026-01-01")
+    await writeLedger(dir, ledger)
+    const onDisk = JSON.parse(await fs.readFile(path.join(dir, ".etymd", "ledger.json"), "utf8"))
+    expect(onDisk.format.lifecycle).toMatch(/done/)
+    expect(onDisk.entries.map((e: { id: string }) => e.id)).toEqual(["l/a"])
   })
 })
