@@ -124,6 +124,29 @@ describe("reconcileLedger", () => {
     expect(diff.resolved.map((e) => e.id)).toEqual(["l/x"])
     expect(ledger.entries.find((e) => e.id === "l/x")?.status).toBe("done")
   })
+
+  // The qualified-skip shape: a once-local ref becomes qualified, the finding stops firing,
+  // and the next run must close its entry — an open claim that no longer holds is a stale
+  // one. While the finding fires, the entry's checkedAgainst stays refreshed.
+  it("records checkedAgainst on the entry, refreshes it while the finding fires, closes it when the claim stops", () => {
+    const dead: Finding = {
+      ...f("comment-truth/dead-decision-ref:scripts/a.sh:D-014"),
+      checkedAgainst: ["docs/decisions.md"],
+    }
+    const first = reconcileLedger(empty, [dead], "2026-01-01")
+    expect(first.ledger.entries[0]?.checkedAgainst).toEqual(["docs/decisions.md"])
+
+    // Still firing on a re-run: the scope refreshes alongside the claim.
+    const moved = { ...dead, checkedAgainst: ["docs/decisions.md", "AGENTS.md"] }
+    const second = reconcileLedger(first.ledger, [moved], "2026-01-02")
+    expect(second.diff.stillOpen.map((x) => x.id)).toEqual([dead.id])
+    expect(second.ledger.entries[0]?.checkedAgainst).toEqual(["docs/decisions.md", "AGENTS.md"])
+
+    // The cite is qualified away: no finding, so the entry resolves — not `open` forever.
+    const third = reconcileLedger(second.ledger, [], "2026-01-03")
+    expect(third.diff.resolved.map((e) => e.id)).toEqual([dead.id])
+    expect(third.ledger.entries.find((e) => e.id === dead.id)?.status).toBe("done")
+  })
 })
 
 describe("resolveEntry", () => {

@@ -538,6 +538,10 @@ describe("state-document truth (the lying-state-doc fixture)", () => {
     expect(ids.filter((i) => i.includes("src/real.ts"))).toEqual([])
     expect(ids.filter((i) => i.includes("D-002"))).toEqual([])
     expect(report.findings.find((f) => f.id.includes("dead-decision-ref"))?.tier).toBe("gap")
+    // The finding carries the searched decisions files as a field — its scope, stated.
+    expect(report.findings.find((f) => f.id.includes("dead-decision-ref"))?.checkedAgainst).toEqual(
+      ["DECISIONS.md"],
+    )
     expect(report.disclosures.some((d) => /Checked 1 state document/.test(d))).toBe(true)
   })
 

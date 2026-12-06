@@ -177,6 +177,10 @@ describe("comment-truth lens", () => {
       "gap src/app.ts:2 cites D-002 — no such entry exists in DECISIONS.md",
       "risk src/app.ts:3 tells agents to run `build:old` — no such script exists",
     ])
+    // The dead-ref finding carries the searched decisions files as a field, so the ledger
+    // entry states its scope instead of leaving the reader to guess it.
+    const deadRef = report.findings.find((f) => f.id.includes("dead-decision-ref"))
+    expect(deadRef?.checkedAgainst).toEqual(["DECISIONS.md"])
   })
 
   it("reports nothing for a repo whose comments are all true", async () => {

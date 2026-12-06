@@ -15,6 +15,10 @@ export interface LedgerEntry {
   status: LedgerStatus
   tier: Finding["tier"]
   claim: string
+  /** The records the claim was last checked against (e.g. the decisions files searched), so
+   *  the committed artefact names its own scope. Refreshed whenever a run re-observes the
+   *  finding. */
+  checkedAgainst?: string[]
   /** Only for dismissed — the human's reason, so the decision survives. */
   reason?: string
   firstSeen: string
@@ -101,6 +105,7 @@ export function reconcileLedger(
         status: "open",
         tier: f.tier,
         claim: f.claim,
+        checkedAgainst: f.checkedAgainst,
         firstSeen: now,
         lastSeen: now,
       })
@@ -114,16 +119,35 @@ export function reconcileLedger(
     if (prev.status === "accepted") {
       // A human accepted this trade-off: keep it recorded and quiet, do not re-nag as "open".
       diff.accepted.push(f)
-      entries.push({ ...prev, tier: f.tier, claim: f.claim, lastSeen: now })
+      entries.push({
+        ...prev,
+        tier: f.tier,
+        claim: f.claim,
+        checkedAgainst: f.checkedAgainst ?? prev.checkedAgainst,
+        lastSeen: now,
+      })
       continue
     }
     if (prev.status === "done") {
       diff.regressed.push(f)
-      entries.push({ ...prev, status: "regressed", tier: f.tier, claim: f.claim, lastSeen: now })
+      entries.push({
+        ...prev,
+        status: "regressed",
+        tier: f.tier,
+        claim: f.claim,
+        checkedAgainst: f.checkedAgainst ?? prev.checkedAgainst,
+        lastSeen: now,
+      })
       continue
     }
     diff.stillOpen.push(f)
-    entries.push({ ...prev, tier: f.tier, claim: f.claim, lastSeen: now })
+    entries.push({
+      ...prev,
+      tier: f.tier,
+      claim: f.claim,
+      checkedAgainst: f.checkedAgainst ?? prev.checkedAgainst,
+      lastSeen: now,
+    })
   }
 
   for (const prev of ledger.entries) {

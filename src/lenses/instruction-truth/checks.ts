@@ -635,6 +635,8 @@ export function checkDecisionRefs(
       tier: "gap",
       claim: `${subject} cites ${asWritten} — no such entry exists in ${ledger.sources.join(", ")}`,
       evidence: [file.path, `${ledger.sources.join(", ")}: no ${asWritten} entry`],
+      // The scope of the miss, as a field: which decisions files were searched for this claim.
+      checkedAgainst: [...ledger.sources],
       why:
         opts.why ??
         "A state doc is read as ground truth on return; a citation the decision record cannot back sends readers to a ruling that was never written.",
