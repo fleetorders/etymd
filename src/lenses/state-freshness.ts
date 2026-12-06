@@ -119,9 +119,28 @@ function hasField(block: string, name: string): boolean {
   return new RegExp(`${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\s*]*:`).test(block)
 }
 
+/**
+ * `## ` heading matches that sit OUTSIDE fenced code blocks — the one scanner the detector
+ * and the normaliser both read. A `## D-…` line inside a ``` fence is an EXAMPLE of a
+ * decision, not one: counting it produced phantom entries, and a repair that cut the file
+ * on the fence's example heading split the fence and promoted the example to a real
+ * decision. A fence opens with a line of backticks (up to three leading spaces; an info
+ * string may follow) and closes on the next such line; an unclosed fence fences the rest
+ * of the file, so drift there reads as "no more headings" — never as phantom ones.
+ */
+function headingsOutsideFences(text: string): RegExpMatchArray[] {
+  const out: RegExpMatchArray[] = []
+  let fenced = false
+  for (const line of text.matchAll(/^.*$/gm)) {
+    if (/^ {0,3}```/.test(line[0])) fenced = !fenced
+    else if (!fenced && line[0].startsWith("## ")) out.push(line as RegExpMatchArray)
+  }
+  return out
+}
+
 /** Shared with instruction-truth, which resolves state-doc decision references against these ids. */
 export function parseDecisionEntries(text: string): DecisionEntry[] {
-  const headings = [...text.matchAll(/^## .*$/gm)]
+  const headings = headingsOutsideFences(text)
   const entries: DecisionEntry[] = []
   for (let i = 0; i < headings.length; i++) {
     const h = headings[i] as RegExpMatchArray
@@ -163,7 +182,7 @@ export type DecisionOrderResult =
  * repair than ordering them, and `--fix` must never make it implicitly.
  */
 export function normaliseDecisionOrder(text: string): DecisionOrderResult {
-  const headings = [...text.matchAll(/^## .*$/gm)]
+  const headings = headingsOutsideFences(text)
   const sections: { start: number; end: number; id?: string; num?: number }[] = []
   for (let i = 0; i < headings.length; i++) {
     const h = headings[i] as RegExpMatchArray
@@ -191,19 +210,44 @@ export function normaliseDecisionOrder(text: string): DecisionOrderResult {
       reason: `a non-decision section (${heading.trim()}) sits between D-entries — the blocks cannot be reordered around it unambiguously; move it by hand`,
     }
   }
+  // The format marker's POSITION is semantic: it binds field requirements to the entries at
+  // or after it, so a marker living inside the movable span (typically inside the entry
+  // that declared the format) changes which entries are bound the moment the blocks move —
+  // a reorder would silently exempt entries the file meant to govern. Only a marker in the
+  // prelude or the trailing sections keeps its relation to every entry under reordering.
+  const marker = MARKER_RE.exec(text)
+  if (marker) {
+    const at = marker.index ?? 0
+    const firstStart = sections[firstD]?.start ?? 0
+    const lastEnd = sections[lastD]?.end ?? text.length
+    if (at >= firstStart && at < lastEnd) {
+      return {
+        kind: "refused",
+        reason: `the ${DECISIONS_FORMAT_MARKER} marker sits between D-entries — reordering would move it across entries it governs (field requirements bind by position); move it by hand`,
+      }
+    }
+  }
   const order = sections
     .map((s, i) => ({ i, num: s.num as number }))
     .filter((s) => sections[s.i]?.id !== undefined)
   const sorted = [...order].sort((a, b) => a.num - b.num) // Array.sort is stable: duplicates keep file order
   if (order.every((s, idx) => s.i === sorted[idx]?.i)) return { kind: "clean" }
   const prelude = text.slice(0, sections[firstD]?.start)
+  // Rebuilt in final order — the sorted D-sections, then the trailing sections — with one
+  // newline-separator rule: a file whose LAST block has no final newline merges into the
+  // next heading the moment it moves earlier (its final word runs directly into the next
+  // `## `), so every section that no longer sits last is separated explicitly. Sections
+  // keep their bytes otherwise; the last slice keeps its missing newline if it stays last.
+  const ordered = [
+    ...sorted.map((s) => sections[s.i] as { start: number; end: number }),
+    ...sections.slice(lastD + 1),
+  ]
   let rebuilt = prelude
-  for (const s of sorted) {
-    const sec = sections[s.i] as { start: number; end: number }
-    rebuilt += text.slice(sec.start, sec.end)
-  }
-  for (const s of sections.slice(lastD + 1)) {
-    rebuilt += text.slice(s.start, s.end)
+  for (let i = 0; i < ordered.length; i++) {
+    const sec = ordered[i] as { start: number; end: number }
+    let slice = text.slice(sec.start, sec.end)
+    if (i + 1 < ordered.length && slice !== "" && !slice.endsWith("\n")) slice += "\n"
+    rebuilt += slice
   }
   const moves: DecisionOrderMove[] = order
     .map((s, idx) => {
@@ -441,7 +485,10 @@ export const stateFreshnessLens: Lens = {
         disclosures.push(
           `${a.path} carries no \`${DECISIONS_FORMAT_MARKER}\` marker — format checks skipped (forward-only, never retroactive); id-sequence checks still ran.`,
         )
-        outOfScope.push(a.path)
+        // NOT out of scope: the id-sequence checks above ran on exactly this file, so its
+        // findings were looked at and may resolve. Filing it as unexamined held every
+        // id-order finding open forever — a --fix that reordered the file reported an empty
+        // resolved set while the ledger silently kept the fixed findings as "held".
         continue
       }
       for (const problem of format.problems) disclosures.push(`${a.path}: ${problem}`)

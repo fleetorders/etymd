@@ -56,16 +56,49 @@ async function applyMechanicalFixes(
   const notes: string[] = []
   for (const file of files) {
     const abs = path.join(cwd, file)
+    // A decisions file may be a symlink to a record shared with another tree; sorting THIS
+    // repo's file must not reorder that other project's history. Both ends are resolved and
+    // the write is kept inside the audit root — a link whose target lives elsewhere is left
+    // alone, named, whatever the finding says.
+    const rootReal = await fs.realpath(cwd)
+    const absReal = await fs.realpath(abs).catch(() => null)
+    if (absReal === null) {
+      notes.push(`  ? ${file} could not be read — left alone`)
+      continue
+    }
+    if (absReal !== rootReal && !absReal.startsWith(rootReal + path.sep)) {
+      notes.push(
+        `  ? ${file} resolves to ${absReal} — outside the audit root (${rootReal}); left alone`,
+      )
+      continue
+    }
     let text: string
     try {
-      text = await fs.readFile(abs, "utf8")
+      text = await fs.readFile(absReal, "utf8")
     } catch {
       notes.push(`  ? ${file} could not be read — left alone`)
       continue
     }
     const res = normaliseDecisionOrder(text)
     if (res.kind === "fixed") {
-      await fs.writeFile(abs, res.text, "utf8")
+      // Conditional on the version read: the sort worked on a snapshot, and an append that
+      // landed between the read and this write would be erased by a blind truncate. The
+      // file is re-read and compared first — a change refuses the fix (re-run takes the
+      // new text); the residual window between this check and the rename is the width of
+      // one write, never the whole sort.
+      const nowText = await fs.readFile(absReal, "utf8").catch(() => null)
+      if (nowText !== text) {
+        notes.push(`  ? ${file} changed while the fix was computed — left alone; re-run`)
+        continue
+      }
+      // Atomic: a sibling temp file renamed over the target, so an interrupted write can
+      // never leave a half-written record behind. The original's mode travels to the temp
+      // file first — a rename would otherwise reset it to the process default.
+      const st = await fs.stat(absReal).catch(() => null)
+      const tmp = `${absReal}.etymd-fix-${process.pid}`
+      await fs.writeFile(tmp, res.text, "utf8")
+      if (st) await fs.chmod(tmp, st.mode)
+      await fs.rename(tmp, absReal)
       const moves = res.moves.map((m) => `${m.id} (position ${m.from} → ${m.to})`).join(", ")
       notes.push(`  ● fixed ${file}: moved ${moves}`)
     } else if (res.kind === "refused") {

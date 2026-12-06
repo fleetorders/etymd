@@ -30,6 +30,30 @@ describe("comment context — example mentions", () => {
     )
   })
 
+  it("a Markdown link destination is a reference, never a bracketed example", () => {
+    // The failure being fixed: [text](PATH) puts only the path inside the parens, so the
+    // bare-bracket rule read every link destination as an appositive enumeration —
+    // "Read [the decision record](DECISIONS.md)" lost its dangling-reference finding while
+    // the bare filename kept it.
+    expect(
+      isExampleMention(
+        before("Read [the decision record](DECISIONS.md)", "DECISIONS.md")[0] as string,
+      ),
+    ).toBe(false)
+    expect(
+      isExampleMention(
+        before("see [docs](docs/notes.md) for detail", "docs/notes.md")[0] as string,
+      ),
+    ).toBe(false)
+    // A genuine appositive enumeration stays an example — its bracket must be judged with
+    // the mention's after-text, so the closing mark is where the rule expects it.
+    const enumMention = mentionsOf(
+      "a longer path (`backup/src/out/2.json`)",
+      "backup/src/out/2.json",
+    )[0]
+    expect(isExampleMention(enumMention?.before as string, enumMention?.after)).toBe(true)
+  })
+
   it("carries the cue across the list it opens, and no further", () => {
     const text = "shapes such as `a/b.ts`, `docs/design/` and `c/d.ts`. Then see e/f.ts"
     expect(isExampleMention(before(text, "docs/design")[0] as string)).toBe(true)

@@ -584,9 +584,13 @@ async function firstLine(file: string): Promise<string> {
 /** `sh`, `bash`, `dash`, `zsh` and the ksh family — via a direct path or `env`. Not `python`,
  * not `node`. The family list mirrors the generated gate's classifier (templates.ts): whatever
  * that gate stages for checking counts here, or a repo whose scripts are all ksh counts zero
- * and the installer silently omits the very step that would have checked them. */
+ * and the installer silently omits the very step that would have checked them. The env arm
+ * skips env's own flags and NAME=value settings the way that classifier does (env -S bash -e
+ * is bash): the classifier reads the interpreter as a name past env's options, and an
+ * installer that missed those shebangs shipped repos whose only scripts went uncounted —
+ * and ungated. */
 const SHELL_SHEBANG =
-  /^#!\s*\/\S*\b(?:(?:ba|da|z)?sh|ksh[0-9-]*|(?:mk|pdk|ok|lk)sh)\b|^#!\s*\/usr\/bin\/env\s+(?:(?:ba|da|z)?sh|ksh[0-9-]*|(?:mk|pdk|ok|lk)sh)\b/
+  /^#!\s*\/\S*\b(?:(?:ba|da|z)?sh|ksh[0-9-]*|(?:mk|pdk|ok|lk)sh)\b|^#!\s*\/usr\/bin\/env\s+(?:-{1,2}[A-Za-z][A-Za-z0-9_-]*(?:\s+\S+)?\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:(?:ba|da|z)?sh|ksh[0-9-]*|(?:mk|pdk|ok|lk)sh)\b/
 
 /** Extensions we treat as shell without opening the file. */
 const SHELL_EXT = /\.(?:sh|bash|zsh|ksh)$/

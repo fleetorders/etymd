@@ -1236,11 +1236,14 @@ if command -v shellcheck >/dev/null 2>&1; then
         # The blocking read takes the lines the bar sits at, ANCHORED to the start of the line:
         # the old unanchored pattern also matched a finding-shaped PATH — a script named
         # "p:12:3: warning:s.sh" put its own name over the bar and refused a push over advice.
-        # The anchor's price: a colon-bearing path whose real warning no longer parses as a
-        # header reads as advice. A tracked path carrying a colon is a rare, pathological
-        # shape, and the doubt read below still refuses when output stops parsing — the
-        # trade is taken with both sides written down.
-        block_pat='^[^:]+:[0-9]+:[0-9]+: (warning|error): '
+        # The path half is greedy (.+), so a colon-bearing tracked path parses with its real
+        # severity — the anchored [^:]+ path read its warnings and errors as advice, shipping
+        # them (fail-open, the worst direction for a gate). The price, written down: a path
+        # that itself embeds ":N:N: warning: " — a literal finding header INSIDE a filename —
+        # can promote its own advice line over the bar. That shape refuses a push it should
+        # pass (fail-closed, named in the output), the safe side of the trade; the doubt read
+        # below still refuses when output stops parsing as gcc lines at all.
+        block_pat='^.+:[0-9]+:[0-9]+: (warning|error): '
         # The doubt read accepts the severities the checker emits at advice level too (note,
         # style, info) and tolerates colons inside the path — its question is not "is this
         # blocking?" but "is this a finding line at all?". A severity word outside the set, or

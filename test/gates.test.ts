@@ -1891,6 +1891,59 @@ describe.skipIf(!existsSync(CLI))("etymd gates — zsh is outside shellcheck's r
     expect(second.stdout).not.toContain("another interpreter")
   })
 
+  it("PINNED: an env -S shebang counts as shell — the installer and the hook agree", async () => {
+    // The failure being fixed: the hook's classifier reads the interpreter as a name past
+    // env's own flags (env -S bash -e is bash), but the installer's counter matched the
+    // interpreter directly after env — so a repo whose only script was extensionless with
+    // that shebang counted zero shell scripts and gates wrote no shellcheck step at all.
+    await baseRepo()
+    await write("tool/run", "#!/usr/bin/env -S bash -e\necho ok\n")
+    await commitAll("chore: env -S tool")
+    await gates()
+    const hook = await prePush()
+    expect(hook).toContain("command -v shellcheck")
+    await recordShellcheck()
+    const log = path.join(dir, "shellcheck.jsonl")
+    const env = await stubEnv({ ETYMD_RECORD: log })
+
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    expect(stdout).toContain("shellcheck")
+    expect((await recorded())[0]?.filter((arg) => arg.startsWith("./"))).toEqual(["./tool/run"])
+  })
+
+  it("PINNED: an error on a colon-bearing path blocks — the line's severity decides, not the anchor", async () => {
+    // The failure being fixed: the blocking pattern's path half could not carry a colon, so
+    // a real error or warning on a colon-bearing tracked path fell out of the blocking read
+    // and shipped as advice — fail-open, the worst direction for a gate. The path half is
+    // greedy now; the line's own severity word decides.
+    await baseRepo()
+    await write("tool/we:ird.sh", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: colon-named tool")
+    await gates()
+    await stub(
+      "shellcheck",
+      `#!/usr/bin/env node
+if (process.argv.includes("--version")) {
+  process.stdout.write("version: 0.0.0-stub\\n")
+  process.exit(0)
+}
+process.stdout.write("./tool/we:ird.sh:3:1: error: colon path finding [SC1234]\\n")
+process.exit(1)
+`,
+    )
+    const env = await stubEnv()
+
+    await expect(
+      runPrePush(env, update("main", await revParse("HEAD"), await revParse("HEAD~1"))),
+    ).rejects.toMatchObject({
+      code: 1,
+      stdout: expect.stringContaining("SC1234"),
+    })
+  })
+
   it.skipIf(!hasShellcheck)(
     "PINNED: a shebang with a tab before its flag pushes clean through real shellcheck",
     async () => {
@@ -1999,7 +2052,7 @@ describe.skipIf(!existsSync(CLI) || !realGrep)(
         [
           "#!/bin/sh",
           'case "$1" in',
-          '  (-E) case "$2" in ("^[^:]+:"*) echo "forced verdict-reader failure" >&2; exit 2 ;; esac ;;',
+          '  (-E) case "$2" in ("^.+:"*) echo "forced verdict-reader failure" >&2; exit 2 ;; esac ;;',
           "esac",
           `exec "${realGrep}" "$@"`,
           "",
