@@ -1508,6 +1508,16 @@ if [ -n "$etymd_bin" ]; then
     exit 1
   }
   case "$src_git_dir" in /*) ;; *) src_git_dir="$(pwd)/$src_git_dir" ;; esac
+  # The audit's screener probe resolves its runner the way this hook resolves the screen:
+  # CONTENT_GATE first, then a dev-build arm that executes a CLI built inside the audited
+  # tree, then PATH. A forwarded branch shipping that arm's marker beside an executable
+  # built CLI would have the audit run the branch's own code with the pusher's permissions —
+  # so pin the probe before it runs: CONTENT_GATE is its first-priority arm, and run_gate
+  # passes it through (it scrubs only git's exported GIT_* names). The pinned value is the
+  # same trusted, absolutised binary the audit itself runs; the pusher's own override, if
+  # any, stays theirs.
+  CONTENT_GATE=\${CONTENT_GATE:-$etymd_bin}
+  export CONTENT_GATE
   (
     audit_tmp=$(mktemp -d) || exit 1
     wt=""
@@ -1628,7 +1638,21 @@ if [ -n "$etymd_bin" ]; then
           fi
           mkdir -p -- "$wt/$dir" || exit 1
           case \${meta%% *} in
-            (120000) ln -s -- "$(gate_git cat-file blob "\${meta##* }")" "$wt/$file" || exit 1 ;;
+            (120000)
+              # .etymd is the audit engine state root — the one path family the audit may
+              # write under (its scan cache; .etymd/cache is gitignored by design, so a
+              # tracked link there is never legitimate). A tracked symlink on that path
+              # would carry any such write through the link, onto a file outside the
+              # worktree this gate built; the invocation runs read-only, but the refusal
+              # stands regardless of vintage: bytes this gate cannot safely place, it will
+              # not certify. (No apostrophes here: this whole script rides inside one
+              # single-quoted string in the emitted hook.)
+              case $file in
+                (.etymd|.etymd/*)
+                  echo "etymd audit: $file is tracked as a symlink — .etymd is the audit engine state root, and a link there could carry engine writes outside the audit worktree" >&2
+                  exit 1 ;;
+              esac
+              ln -s -- "$(gate_git cat-file blob "\${meta##* }")" "$wt/$file" || exit 1 ;;
             (*)
               gate_git cat-file blob "\${meta##* }" > "$wt/$file" || exit 1
               case \${meta%% *} in (100755) chmod +x "$wt/$file" || exit 1 ;; esac ;;

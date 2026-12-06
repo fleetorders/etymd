@@ -2659,6 +2659,126 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     expect(body).toContain("--no-ledger --read-only-root --fail-on")
   })
 
+  it("PINNED: a tracked symlink under .etymd refuses the push — the audit's state root cannot be a link out of the tree", async () => {
+    // The failure being fixed: .etymd is the one path family the audit engine may write
+    // under (its scan cache), and a tracked symlink there — .etymd itself, or anything
+    // under it — would carry that write through the link onto a file outside the
+    // throwaway worktree this gate built. The invocation now runs read-only, and the
+    // materialiser refuses the link outright regardless of the running engine's vintage:
+    // .etymd/cache is gitignored by design, so a tracked link there is never legitimate.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    const base = await revParse("HEAD")
+    // A sentinel the carried write would land on: the link points outside the tree.
+    await fs.mkdir(path.join(dir, "outside"), { recursive: true })
+    await fs.symlink(path.join(dir, "outside"), path.join(dir, ".etymd"))
+    await commitAll("chore: state root as a tracked symlink")
+    const head = await revParse("HEAD")
+    // The deeper shape — a regular .etymd directory with the link one level down, where
+    // the scan cache itself would land.
+    await pExecFile("git", ["rm", "-q", "--cached", ".etymd"], { cwd: dir })
+    await fs.rm(path.join(dir, ".etymd"))
+    await fs.mkdir(path.join(dir, ".etymd"), { recursive: true })
+    await fs.symlink(path.join(dir, "outside"), path.join(dir, ".etymd", "cache"))
+    await commitAll("chore: cache path as a tracked symlink")
+    const head2 = await revParse("HEAD")
+    // The audit stand-in is created only now, so the fixture commits never carry it.
+    const env = await pushEnv()
+
+    await expect(runPrePush(env, update("main", head, base))).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining(".etymd is tracked as a symlink"),
+    })
+    // Nothing escaped: the sentinel directory stayed empty.
+    expect(await fs.readdir(path.join(dir, "outside"))).toEqual([])
+    await expect(runPrePush(env, update("main", head2, head))).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining(".etymd/cache is tracked as a symlink"),
+    })
+    expect(await fs.readdir(path.join(dir, "outside"))).toEqual([])
+  })
+
+  it("PINNED: the audit's screener probe is pinned to the trusted auditor — a pushed dist/cli.js never runs", async () => {
+    // The failure being fixed: the audit's gate-integrity probe resolves its runner with
+    // a dev-build arm that EXECUTES ./dist/cli.js out of the tree being audited. A
+    // forwarded branch shipping that arm's marker beside an executable dist/cli.js had
+    // the audit run the branch's own code with the pusher's permissions — inside a gate
+    // whose whole design is that pushed bytes are data. The hook now pins CONTENT_GATE
+    // (the probe's first-priority arm) to the same trusted, absolutised binary the audit
+    // itself runs; the pusher's own override, if any, stays theirs.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    // The crafted tip: a hook carrying the dev-build arm's marker and its screen call,
+    // beside an executable dist/cli.js that records its own execution. This is the exact
+    // shape the arm would pick up.
+    await write(
+      ".githooks/pre-commit",
+      [
+        "#!/bin/sh",
+        'GATE="${CONTENT_GATE:-$(if [ -x ./dist/cli.js ]; then echo ./dist/cli.js; else command -v etymd || true; fi)}"',
+        'if [ -x "$GATE" ]; then',
+        '  "$GATE" screen --staged',
+        "fi",
+        "",
+      ].join("\n"),
+    )
+    await write(
+      "dist/cli.js",
+      `#!/bin/sh\nprintf 'pushed-cli-ran\\n' >> ${JSON.stringify(path.join(dir, "probe-ran"))}\nexit 0\n`,
+    )
+    await fs.chmod(path.join(dir, "dist", "cli.js"), 0o755)
+    // --no-verify: committing the plant through the crafted pre-commit would execute it
+    // right there (the crafted GATE resolution prefers ./dist/cli.js) — the execution
+    // under test is the PUSH's, and only that one.
+    await pExecFile("git", ["add", "."], { cwd: dir })
+    await pExecFile(
+      "git",
+      ["commit", "-q", "--no-verify", "-m", "chore: marker and planted runner"],
+      {
+        cwd: dir,
+        env: GIT_ENV,
+      },
+    )
+    const head = await revParse("HEAD")
+    const base = await revParse("HEAD~1")
+
+    // The real CLI audits: only the genuine article carries the probe being pinned. It
+    // is placed on PATH as a sibling directory the hook resolves before anything else.
+    // The audit's own findings about the planted hook may legitimately refuse the push —
+    // reported, never run — so either outcome is taken; only the sentinel discriminates.
+    const trusted = path.join(dir, "trusted-bin")
+    await fs.mkdir(trusted, { recursive: true })
+    await fs.symlink(CLI, path.join(trusted, "etymd"))
+    const res = await runPrePush(
+      {
+        ...process.env,
+        PATH: `${trusted}${path.delimiter}${process.env.PATH}`,
+      },
+      update("main", head, base),
+    ).then(
+      (r) => r,
+      (e) => e,
+    )
+    // The audit ran — and the pushed tree's own cli.js never executed: no sentinel.
+    expect(res.stdout).toContain("the pushed tip")
+    await expect(fs.access(path.join(dir, "probe-ran"))).rejects.toThrow()
+  })
+
+  it("PINNED: the emitted pre-push pins the probe before the audit loop", async () => {
+    // The textual pin: CONTENT_GATE — the probe's first-priority arm — is exported
+    // ahead of the audit loop, defaulting to the trusted binary the audit itself runs,
+    // and the default yields to the pusher's own override.
+    await baseRepo()
+    await gates()
+    const hook = await prePush()
+    expect(hook).toContain("CONTENT_GATE=${CONTENT_GATE:-$etymd_bin}")
+    expect(hook).toContain("export CONTENT_GATE")
+  })
+
   it("PINNED: the audit's helpers run on the PATH the hook chooses — pushed env/node cannot shadow them", async () => {
     // The tool's capture (the pinned test above) fixed the auditor's own lookup; the audit's
     // helpers still searched the caller's PATH with the cwd inside the audited tree —
