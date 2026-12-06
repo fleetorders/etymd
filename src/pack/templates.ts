@@ -899,45 +899,48 @@ if command -v shellcheck >/dev/null 2>&1; then
     trap 'exit 1' 1 2 3 15
     # Every commit in each pushed range, never the tip alone: pushing two commits — a bad
     # script, then its fix — passed a tip-only read while the bad commit landed on the remote.
-    # An all-zero local sha is a delete (nothing to check). An all-zero REMOTE sha is a new
-    # branch: everything the pushed-to remote does not already have is being pushed, so the
-    # range is the local sha minus THAT remote's tracking refs — commits it already holds are
-    # not re-read here. That is a cost bound, not a proof: a commit that reached the remote
-    # ungated (pushed from a clone where these hooks sit inert, or with --no-verify) and was
-    # fetched into this clone stays outside the range — a known gap that only checks running on
-    # the remote's side (CI) can close. Commits only OTHER remotes hold were gated by nobody
-    # (a fetch runs no hooks), so they stay in the range and are read here. $1 carries the
-    # pushed-to remote's name, but a push can name a URL instead (git push <url>), and --remotes=<url>
-    # matches no refs — it would negate nothing and check a fresh clone's entire history, the
-    # exact cost blowup this range design exists to avoid — so the tracking-ref subtraction
-    # applies only where $1 names a remote this clone has configured. A URL push keeps the
-    # wide bound and its old residue on a NEW branch, where no destination sha exists to
-    # bound anything; on an EXISTING branch the destination sha bounds the range ALONE:
-    # subtracting every remote's tracking refs there once zeroed a range whose commits the
-    # destination lacked but an unrelated remote happened to hold — exactly the pushed bytes,
-    # left unchecked. A NAMED remote this clone never fetched negates nothing either (no refs
-    # under refs/remotes/<name>/), so the range is the whole history — deliberate, not the
-    # wide bound: negating every remote's refs here would let a commit merely FETCHED from a
-    # second remote (gated by nobody on its way in) ship unchecked, the exact hole the bound
-    # exists to close. The cost is paid in checking, never in skipping, and it is NAMED —
-    # a long silent push reads as a hung one. A remote sha this clone has never seen (the
-    # remote moved on since the
-    # last fetch) cannot bound a range, so it takes the same new-branch rule instead of
-    # refusing a push the gate could have read. The same subtraction bounds the EXISTING-branch
-    # range: a branch that merged the upstream drags commits a remote already holds into
-    # "$rsha..$lsha", and each was re-checked at its own tree, where later fixes do not exist —
-    # so that range is the local sha minus the remote sha AND the remote-tracking refs —
-    # but only the configured remote's refs, never everyone's (the URL case above).
+    # An all-zero local sha is a delete (nothing to check). For an EXISTING branch the
+    # destination sha reported by the push bounds what that destination will receive; tracking
+    # refs may narrow that range further ONLY where they describe the push destination itself —
+    # a configured remote whose single push URL is its fetch URL, so its refs/remotes/<name>
+    # were fetched from the very host being pushed to. Every other push is described by
+    # nobody's tracking refs: a path or URL push has none of its own, and a remote whose
+    # fetch and push URLs differ is described by refs fetched from a DIFFERENT host. The
+    # subtraction exists so a branch that merged the upstream does not drag commits the
+    # destination already holds back into the range (each re-read at its own tree, where
+    # later fixes do not exist) — where no bound is faithful that saving is simply not
+    # taken. Both unfaithful shapes once zeroed the range while the destination held none
+    # of it: a branch created by path while an unrelated remote tracked its tip, and a
+    # named remote updated over a second URL whose fetch-side refs already carried the
+    # tip — exactly the pushed bytes, left unchecked. An all-zero REMOTE sha (a new branch)
+    # or one this clone has never seen cannot bound anything, so with no faithful bound the
+    # whole reachable history is checked: the cost a first push from a fresh clone already
+    # reads like (said up front below), never the unchecked-by-inference shape above — and
+    # never a refusal of a push the gate could have read, either. The faithful bound is a
+    # cost bound, not a proof: a commit that reached the remote ungated (pushed from a clone
+    # where these hooks sit inert, or with --no-verify) and was fetched into this clone
+    # stays outside the range — a known gap that only checks running on the remote's side
+    # (CI) can close — and commits only OTHER remotes hold were gated by nobody (a fetch
+    # runs no hooks), so they stay in the range and are read here. A faithful remote this
+    # clone never fetched negates nothing (no refs under refs/remotes/<name>/), so the range
+    # is the whole history — deliberate, and named below as it happens, never a silent
+    # skip. The cost is paid in checking, never in skipping, and it is NAMED — a long
+    # silent push reads as a hung one.
     # Enumeration failure refuses the push: a range
     # the gate could not list is a range it did not read.
     # (pattern) with both parens: bash 3.2 (macOS /bin/sh) cannot parse an unbalanced )
     # in a case pattern.
     # Resolved once, before the loop, from the same $1 git passed this hook.
-    bound="--remotes"
+    bound=""
     if git remote get-url "$1" >/dev/null 2>&1; then
-      bound="--remotes=$1"
-      if [ -z "$(git for-each-ref --count=1 --format=x "refs/remotes/$1/")" ]; then
-        echo "› shellcheck: remote $1 is configured but not fetched here — no tracking refs to bound the range, so the whole history is checked (a commit merely fetched from another remote was gated by nobody and stays checked)"
+      fetch_url=$(git remote get-url "$1")
+      # --all on the push side: several push URLs describe several destinations, and no
+      # one of them may stand in for the fetch URL the tracking refs were read from.
+      if [ -n "$fetch_url" ] && [ "$(git remote get-url --push --all "$1")" = "$fetch_url" ]; then
+        bound="--remotes=$1"
+        if [ -z "$(git for-each-ref --count=1 --format=x "refs/remotes/$1/")" ]; then
+          echo "› shellcheck: remote $1 is configured but not fetched here — no tracking refs to bound the range, so the whole history is checked (a commit merely fetched from another remote was gated by nobody and stays checked)"
+        fi
       fi
     fi
     : > "$shellcheck_tmp/shas" || exit 1
@@ -949,17 +952,24 @@ if command -v shellcheck >/dev/null 2>&1; then
       case "$rsha" in
         (*[!0]*)
           if git cat-file -e "\${rsha}^{commit}" 2>/dev/null; then
-            if [ "$bound" = "--remotes" ]; then
-              # URL/path push: no configured remote's tracking refs to subtract —
-              # the destination sha alone bounds what that destination will receive.
-              git rev-list "$lsha" --not "$rsha"
-            else
+            if [ -n "$bound" ]; then
               git rev-list "$lsha" --not "$rsha" "$bound"
+            else
+              # No faithful tracking bound (see above) — the destination sha alone
+              # bounds what that destination will receive.
+              git rev-list "$lsha" --not "$rsha"
             fi
-          else
+          elif [ -n "$bound" ]; then
             git rev-list "$lsha" --not "$bound"
+          else
+            git rev-list "$lsha"
           fi ;;
-        (*) git rev-list "$lsha" --not "$bound" ;;
+        (*)
+          if [ -n "$bound" ]; then
+            git rev-list "$lsha" --not "$bound"
+          else
+            git rev-list "$lsha"
+          fi ;;
       esac >> "$shellcheck_tmp/shas" || exit 1
     done || {
       echo "etymd: could not enumerate the commits being pushed for shellcheck" >&2
@@ -1422,7 +1432,13 @@ export function generatePrePushHook(
 # (deletes only) audits nothing, and says so. A ref that resolves to no commit — a tag
 # pointing at a blob or a tree — has no tree of scripts to audit either: worktree add
 # cannot stand one up, and refusing the push for that rejects a valid tag, so it is
-# skipped with the same disclosure the shell gate gives its unparsable dialects. Every
+# skipped with the same disclosure the shell gate gives its unparsable dialects. But
+# "no commit" must be POSITIVELY identified before that skip is taken: the failure of a
+# single reachability probe reads the same for a readable blob and for an object this
+# clone cannot read, and unreadable pushed bytes once took the skip meant for the
+# harmless ones. The tip is typed outright and a tag is peeled and typed again; only a
+# positively-typed blob or tree is the skip, and anything unreadable or untypable
+# refuses the push — bytes the gate did not read are not bytes it certifies. Every
 # exit — a refused audit, a failed
 # materialisation, a signal — deregisters the tip's worktree before its directory goes:
 # removing only the directory left a registration pointing at nothing behind every failed
@@ -1479,10 +1495,23 @@ if [ -n "$etymd_bin" ]; then
     (*) audit_path="$audit_path\${node_dir:+:$node_dir}" ;;
   esac
   audit_path="$audit_path:/usr/bin:/bin:/usr/sbin:/sbin"
+  # The source repository, resolved ONCE with the inherited environment intact and passed
+  # as a flag to every scrubbed git call below: run_gate strips the exported GIT_* names,
+  # and a checkout whose repository is known only through GIT_DIR — no .git pointer in its
+  # working directory — left every scrubbed git standing in no repository at all, so
+  # worktree add built its tree against whatever repository git walked up to from the
+  # hook's directory instead, and the audit never saw the pushed tree. A flag survives
+  # the scrub; the environment does not. Made absolute, because rev-parse may answer
+  # relative to the directory the hook started in.
+  src_git_dir=$(git rev-parse --git-dir 2>/dev/null) || {
+    echo "✗ etymd audit: cannot resolve this repository's git directory — refusing the push rather than auditing from an unnamed repository" >&2
+    exit 1
+  }
+  case "$src_git_dir" in /*) ;; *) src_git_dir="$(pwd)/$src_git_dir" ;; esac
   (
     audit_tmp=$(mktemp -d) || exit 1
     wt=""
-    trap '[ -z "$wt" ] || run_gate git -c core.hooksPath=/dev/null worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$audit_tmp"' 0
+    trap '[ -z "$wt" ] || run_gate git --git-dir="$src_git_dir" -c core.hooksPath=/dev/null worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$audit_tmp"' 0
     trap 'exit 1' 1 2 3 15
     : > "$audit_tmp/tips" || exit 1
     printf '%s\\n' "$refs" | while read -r _lref lsha _rref rsha; do
@@ -1499,32 +1528,67 @@ if [ -n "$etymd_bin" ]; then
     tab=$(printf '\\t')
     for tip in $tips; do
       # Only a ref that resolves to a commit has a tree to audit (see the block comment);
-      # anything else is skipped with disclosure, never refused and never silent.
-      if ! git cat-file -e "\${tip}^{commit}" 2>/dev/null; then
-        echo "› etymd audit: $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") resolves to no commit (a tagged blob or tree?) — no tree to audit; not audited, not failed"
-        continue
+      # anything else is skipped with disclosure, never refused and never silent. But
+      # "anything else" must be POSITIVELY identified first: the old single probe cannot
+      # tell a readable blob from an object this clone cannot read (the same failure for
+      # both), and an unreadable one once sailed through as a "tagged blob" — pushed bytes
+      # the audit never saw. The tip is typed outright; a tag is peeled and its final
+      # object typed. Only a positively-typed blob or tree is the harmless skip, and
+      # anything unreadable or untypable refuses the push: bytes the gate did not read
+      # are not bytes it certifies.
+      tip_type=$(git cat-file -t "$tip" 2>/dev/null) || tip_type=""
+      case "$tip_type" in
+        (blob|tree)
+          echo "› etymd audit: $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") is a $tip_type (a tagged blob or tree?) — no tree to audit; not audited, not failed"
+          continue ;;
+        ("")
+          echo "✗ etymd audit: cannot read pushed object $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") — refusing the push rather than certifying bytes this gate did not read" >&2
+          exit 1 ;;
+      esac
+      if [ "$tip_type" = tag ]; then
+        if ! peeled=$(git rev-parse --verify "\${tip}^{}" 2>/dev/null) \\
+          || ! peeled_type=$(git cat-file -t "$peeled" 2>/dev/null); then
+          echo "✗ etymd audit: cannot read what $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") points at — refusing the push rather than certifying bytes this gate did not read" >&2
+          exit 1
+        fi
+        case "$peeled_type" in
+          (commit) ;;
+          (blob|tree)
+            echo "› etymd audit: $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") resolves to a $peeled_type (a tagged blob or tree?) — no tree to audit; not audited, not failed"
+            continue ;;
+          (*)
+            echo "✗ etymd audit: $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") points at a $peeled_type — no tree to audit and no skip this gate certifies; refusing the push" >&2
+            exit 1 ;;
+        esac
       fi
       wt=$(mktemp -d "$audit_tmp/tip.XXXXXX") || exit 1
       # Materialised through run_gate, like the audit itself: git exports GIT_DIR and friends
       # to this hook, and a child git that inherits them ignores its cwd — an unscrubbed
       # read-tree writes the pushing checkout's REAL index while the audit tree's stays
       # empty (the audit's enumeration then sees nothing), and an unscrubbed worktree add or
-      # ls-tree acts on the exporting repo instead of this one. Git's own stderr is kept and
-      # printed under the refusal: a stale lock or a disk condition is something an operator
-      # can act on, a bare nonzero is not.
-      if ! run_gate git -c core.hooksPath=/dev/null worktree add --detach --no-checkout -q "$wt" "$tip" 2> "$audit_tmp/materialise.err" \\
+      # ls-tree acts on the exporting repo instead of this one. The source git dir rides
+      # along as a flag on the scrubbed calls: the scrub that makes them safe is the same
+      # one that erases the inherited GIT_DIR a no-.git checkout depends on (read-tree
+      # keeps resolving through the audit worktree's own .git file). Git's own stderr is
+      # kept and printed under the refusal: a stale lock or a disk condition is something
+      # an operator can act on, a bare nonzero is not.
+      if ! run_gate git --git-dir="$src_git_dir" -c core.hooksPath=/dev/null worktree add --detach --no-checkout -q "$wt" "$tip" 2> "$audit_tmp/materialise.err" \\
         || ! run_gate git -C "$wt" -c core.hooksPath=/dev/null read-tree "$tip" >> "$audit_tmp/materialise.err" 2>&1 \\
-        || ! run_gate git ls-tree -r -z "$tip" > "$audit_tmp/audit-entries" 2>> "$audit_tmp/materialise.err"; then
+        || ! run_gate git --git-dir="$src_git_dir" ls-tree -r -z "$tip" > "$audit_tmp/audit-entries" 2>> "$audit_tmp/materialise.err"; then
         echo "✗ etymd audit: could not materialise $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") for the audit — refusing the push rather than certifying bytes this gate did not read; git's reason follows" >&2
         cat "$audit_tmp/materialise.err" >&2
         exit 1
       fi
       st=0
-      xargs -0 sh -c 'wt=$1; tab=$2; shift 2
+      xargs -0 sh -c 'wt=$1; tab=$2; src=$3; shift 3
         # The same GIT_* scrub as the hook run_gate, inlined: this loop is its own shell, the
         # function is not in scope, and a cat-file inheriting git exported names would read
-        # the exporting repo objects, not this tip.
+        # the exporting repo objects, not this tip. The source git dir rides along as a flag
+        # ($3) for the same reason it does on the worktree add: the scrub erases GIT_DIR,
+        # and a checkout with no .git pointer of its own would leave these cat-files with
+        # no repository to read from at all.
         gate() { env $(env | grep -o "^GIT_[A-Za-z0-9_]*" | sed "s/^/-u /") "$@"; }
+        gate_git() { gate git --git-dir="$src" "$@"; }
         # A record path must stay inside the worktree: the git writers themselves refuse a
         # tree entry whose name carries .., but a hand-forged or corrupted object reaches
         # ls-tree verbatim, and an escaping name writes outside the tree this gate just
@@ -1564,12 +1628,12 @@ if [ -n "$etymd_bin" ]; then
           fi
           mkdir -p -- "$wt/$dir" || exit 1
           case \${meta%% *} in
-            (120000) ln -s -- "$(gate git cat-file blob "\${meta##* }")" "$wt/$file" || exit 1 ;;
+            (120000) ln -s -- "$(gate_git cat-file blob "\${meta##* }")" "$wt/$file" || exit 1 ;;
             (*)
-              gate git cat-file blob "\${meta##* }" > "$wt/$file" || exit 1
+              gate_git cat-file blob "\${meta##* }" > "$wt/$file" || exit 1
               case \${meta%% *} in (100755) chmod +x "$wt/$file" || exit 1 ;; esac ;;
           esac
-        done' sh "$wt" "$tab" < "$audit_tmp/audit-entries" || st=$?
+        done' sh "$wt" "$tab" "$src_git_dir" < "$audit_tmp/audit-entries" || st=$?
       if [ "$st" -ne 0 ]; then
         echo "✗ etymd audit: could not materialise $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") for the audit — a tracked entry could not be written as its raw blob — refusing the push rather than certifying bytes this gate did not read" >&2
         exit 1
@@ -1584,8 +1648,10 @@ if [ -n "$etymd_bin" ]; then
       # whose target exists; -L catches the dangling one where -e reads absent — either way
       # the destination entry is present and the link is not made. show-toplevel runs
       # through the scrub like the materialisation: an exported GIT_WORK_TREE answers for
-      # the exporting repo, and the link would be looked for in the wrong checkout.
-      checkout_root=$(run_gate git rev-parse --show-toplevel 2>/dev/null) \\
+      # the exporting repo, and the link would be looked for in the wrong checkout. The
+      # source git dir rides along as a flag here too, so a no-.git checkout still finds
+      # its repository once the scrub has erased GIT_DIR.
+      checkout_root=$(run_gate git --git-dir="$src_git_dir" rev-parse --show-toplevel 2>/dev/null) \\
         && [ -d "$checkout_root/node_modules" ] \\
         && [ ! -e "$wt/node_modules" ] && [ ! -L "$wt/node_modules" ] \\
         && ln -s "$checkout_root/node_modules" "$wt/node_modules" || :
@@ -1603,8 +1669,9 @@ if [ -n "$etymd_bin" ]; then
       # the checks passed, and a cleanup that fails anyway refuses the push NAMING the tree
       # and the tip it audited, with git's stderr beside it — a bare nonzero exit after a
       # green audit is a refusal nobody can act on. Run scrubbed like the materialisation:
-      # the trap's own remove (a silent best effort) hits the same hazard.
-      if ! run_gate git -c core.hooksPath=/dev/null worktree remove --force "$wt" >/dev/null 2> "$audit_tmp/remove.err"; then
+      # the trap's own remove (a silent best effort) hits the same hazard, and carries the
+      # source git dir as a flag for the same reason.
+      if ! run_gate git --git-dir="$src_git_dir" -c core.hooksPath=/dev/null worktree remove --force "$wt" >/dev/null 2> "$audit_tmp/remove.err"; then
         echo "✗ etymd audit: could not remove the audited worktree $wt (tip $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip")) — cleanup failed after the audit passed; refusing the push; git's reason follows" >&2
         cat "$audit_tmp/remove.err" >&2
         exit 1

@@ -906,12 +906,15 @@ describe.skipIf(!existsSync(CLI))(
     )
 
     it.skipIf(!hasShellcheck)(
-      "a URL-targeted push keeps the wide bound — no configured remote to narrow by",
+      "PINNED: a path-pushed new branch with an unrelated remote holding the tip checks the whole history",
       async () => {
-        // $1 as a URL matches no configured remote, and --remotes=<url> would negate nothing —
-        // a fresh clone's entire history checked on its first push. The hook falls back to
-        // every remote-tracking ref, so the fetched commit stays excluded exactly as before
-        // the bound was narrowed.
+        // The failure being fixed: a push by
+        // PATH or URL has no tracking refs of its own — no configured remote describes
+        // the destination — so the old zero-rsha fallback, subtracting EVERY remote's
+        // refs, let an unrelated remote's copy of the tip subtract the pushed bytes
+        // themselves: the push sailed through as "no commit in the pushed refs". Without
+        // a faithful bound the whole reachable history is checked — the cost a first
+        // push from a fresh clone already reads like — and a fetched copy gates nobody.
         await baseRepo()
         await write("tool/do.sh", "#!/bin/sh\nnever_used=1\necho ok\n")
         await commitAll("chore: bad script")
@@ -926,13 +929,55 @@ describe.skipIf(!existsSync(CLI))(
         await pExecFile("git", ["update-ref", "refs/remotes/other/main", bad], { cwd: dir })
         const head = await revParse("HEAD")
 
-        const { stdout } = await runPrePushRemote(
-          env,
-          path.join(dir, "origin.git"),
-          update("main", head, ZERO),
+        // The path push names no remote, and other's tracking ref holds the bad commit
+        // (the fetch shape) — none of it may stand in for the destination: 3 commits,
+        // bad one included, and its script refuses the push.
+        await expect(
+          runPrePushRemote(env, path.join(dir, "origin.git"), update("main", head, ZERO)),
+        ).rejects.toMatchObject({
+          code: 1,
+          stdout: expect.stringContaining("3 commit(s) in the pushed range"),
+        })
+      },
+    )
+
+    it.skipIf(!hasShellcheck)(
+      "PINNED: a remote whose push URL differs from its fetch URL bounds nothing — the destination sha alone",
+      async () => {
+        // The second zeroed shape of the same finding: a NAMED remote pushed over a
+        // second URL. Its refs/remotes/<name> were fetched from a DIFFERENT host than
+        // the one being pushed to, so they may not narrow the range — the old bound
+        // subtracted them anyway, and a fetch-side ref that already carried the pushed
+        // tip zeroed the range: exactly the pushed bytes, unchecked. Only a remote whose
+        // single push URL is its fetch URL may speak for the destination.
+        await baseRepo()
+        await write("tool/do.sh", "#!/bin/sh\necho base\n")
+        await commitAll("chore: base script")
+        const base = await revParse("HEAD")
+        await write("tool/do.sh", "#!/bin/sh\nnever_used=1\necho bad\n")
+        await commitAll("chore: bad script")
+        const bad = await revParse("HEAD")
+        await gates()
+        const env = await stubEnv()
+        // origin fetches from origin.git but pushes to mirror.git: its tracking refs
+        // describe the fetch host, never this push's destination.
+        await pExecFile("git", ["remote", "add", "origin", path.join(dir, "origin.git")], {
+          cwd: dir,
+        })
+        await pExecFile(
+          "git",
+          ["remote", "set-url", "--push", "origin", path.join(dir, "mirror.git")],
+          { cwd: dir },
         )
-        expect(stdout).toContain("1 commit(s) in the pushed range")
-        expect(stdout).not.toContain("SC2034")
+        // The fetch-side tracking ref already carries the pushed tip.
+        await pExecFile("git", ["update-ref", "refs/remotes/origin/main", bad], { cwd: dir })
+
+        await expect(
+          runPrePushRemote(env, "origin", update("main", bad, base)),
+        ).rejects.toMatchObject({
+          code: 1,
+          stdout: expect.stringContaining("1 commit(s) in the pushed range"),
+        })
       },
     )
 
@@ -2871,12 +2916,67 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     expect(Number(auditCount?.split(" ")[1])).toBeGreaterThan(0)
   })
 
-  it("PINNED: a ref that resolves to no commit is skipped with disclosure, never refused", async () => {
+  it("PINNED: a checkout with no .git pointer — GIT_DIR exported — materialises and audits green", async () => {
+    // The failure being fixed: run_gate
+    // scrubs the exported GIT_* names, and a checkout whose repository is known only
+    // through GIT_DIR (no .git pointer in its working directory) left every scrubbed git
+    // standing in no repository at all — worktree add failed, and the push was refused
+    // rather than auditing from an unnamed repository. The source git dir is resolved
+    // ONCE with the inherited environment intact, absolutised, and passed as --git-dir
+    // on every scrubbed call (worktree add, ls-tree, the per-entry cat-files, the
+    // removals): a flag survives the scrub; the environment does not.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await write("data.txt", "payload\n")
+    await commitAll("chore: script and data")
+    await gates()
+    const log = path.join(dir, "audit-count.log")
+    await stub(
+      "etymd",
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then printf "version: 0.0.0-stub\\n"; exit 0; fi',
+        'printf \'audit %s\\n\' "$(git ls-files | wc -l | tr -d "[:space:]")" >> "$ETYMD_RECORD"',
+        "exit 0",
+      ].join("\n") + "\n",
+    )
+    const tip = await revParse("HEAD")
+    const base = await revParse("HEAD~1")
+    // The no-.git shape: the repository directory moved out of the working directory's
+    // reach, known only through the exported GIT_DIR — exactly what a checkout created
+    // around an external git dir looks like to every scrubbed call.
+    await fs.rename(path.join(dir, ".git"), path.join(dir, "gitstore"))
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+      ETYMD_RECORD: log,
+      GIT_DIR: path.join(dir, "gitstore"),
+    }
+
+    const { stdout } = await runPrePush(env, update("main", tip, base))
+    expect(stdout).toContain("the pushed tip")
+    const logText = await fs.readFile(log, "utf8")
+    const auditCount = logText
+      .split("\n")
+      .find((l) => /^audit \d+$/.test(l.trim()))
+      ?.trim()
+    // The audit tree's index was filled and the audit read the tree it was handed — the
+    // materialisation found the repository the scrub had erased.
+    expect(auditCount).toBeDefined()
+    expect(Number(auditCount?.split(" ")[1])).toBeGreaterThan(0)
+  })
+
+  it("PINNED: a ref that resolves to no commit is skipped with disclosure, never refused — and only on a positive typing", async () => {
     // The failure being fixed: worktree add cannot stand up a blob or a tree, so a push
     // carrying a tag that points at one failed the materialisation and REFUSED a valid
     // push — the audit half rejected what the shell half already tolerated (rev-list on a
     // blob is silently empty). A ref with no commit has no tree of scripts to audit: it is
-    // skipped with a disclosure line, not failed and not silent.
+    // skipped with a disclosure line, not failed and not silent. But the skip is taken
+    // only on a POSITIVE typing: the tip
+    // is typed outright (a bare blob says so), and a tag is peeled and its final object
+    // typed again (a tagged blob resolves through the peel) — never on the failure of a
+    // single reachability probe, which reads the same for a readable blob and for bytes
+    // this clone cannot read.
     await baseRepo()
     await write("scripts/run", "#!/bin/sh\necho ok\n")
     await commitAll("chore: script")
@@ -2893,8 +2993,82 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
       env,
       `refs/tags/notcommit ${blob} refs/tags/notcommit ${ZERO}`,
     )
-    expect(stdout).toContain("resolves to no commit")
+    expect(stdout).toContain("is a blob")
     expect(stdout).toContain("not audited, not failed")
+
+    // The tag shape: an annotated tag whose final object is the same blob. The peel must
+    // land on the blob and take the same skip, naming what it resolved to.
+    const tag = spawnSync("git", ["mktag"], {
+      cwd: dir,
+      input: `object ${blob}\ntype blob\ntag vblob\ntagger t <t@example.invalid> 1700000000 +0000\n\na tagged blob\n`,
+      encoding: "utf8",
+    }).stdout?.trim()
+    await pExecFile("git", ["update-ref", "refs/tags/vblob", tag], { cwd: dir })
+    const { stdout: viaTag } = await runPrePush(
+      env,
+      `refs/tags/vblob ${tag} refs/tags/vblob ${ZERO}`,
+    )
+    expect(viaTag).toContain("resolves to a blob")
+    expect(viaTag).toContain("not audited, not failed")
+  })
+
+  it.skipIf(hasShellcheck)(
+    "PINNED: an unreadable pushed object refuses the push — the blob skip is for positively-typed blobs only",
+    async () => {
+      // The failure being fixed: the old single probe (cat-file -e "${tip}^{commit}")
+      // fails IDENTICALLY for a readable blob and for an object this clone cannot read,
+      // so unreadable pushed bytes took the "tagged blob" skip and the push certified
+      // without reading them. Now an untypable tip refuses ("cannot read pushed object")
+      // and a tag whose target cannot be read refuses ("cannot read what ... points at").
+      // Masking note: with shellcheck installed the shell half refuses these pushes even
+      // earlier (its enumeration cannot rev-list a missing object), so this end-to-end leg
+      // runs only where shellcheck is absent — there the audit's own typing is the only
+      // reader. The emitted-hook arms are pinned textually by the test below regardless.
+      await baseRepo()
+      await write("scripts/run", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: script")
+      await gates()
+      const env = await stubEnv()
+      const missing = "e".repeat(40)
+
+      await expect(runPrePush(env, update("main", missing, ZERO))).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringContaining("cannot read pushed object"),
+      })
+
+      const dangling = spawnSync(
+        "git",
+        ["hash-object", "-t", "tag", "-w", "--stdin", "--literally"],
+        {
+          cwd: dir,
+          input: `object ${missing}\ntype commit\ntag broken\ntagger t <t@example.invalid> 1700000000 +0000\n\npoints nowhere\n`,
+          encoding: "utf8",
+        },
+      ).stdout?.trim()
+      await pExecFile("git", ["update-ref", "refs/tags/broken", dangling], { cwd: dir })
+      await expect(
+        runPrePush(env, `refs/tags/broken ${dangling} refs/tags/broken ${ZERO}`),
+      ).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringContaining("cannot read what"),
+      })
+    },
+  )
+
+  it("PINNED: the emitted pre-push types every tip before any blob skip — the refusal arms exist, the single-probe skip does not", async () => {
+    // The textual pin that holds wherever shellcheck is installed: the audit block types
+    // the tip outright (cat-file -t), peels tags and types the result, refuses the
+    // untypable and the unreadable target, and keeps a skip ONLY for positively-typed
+    // blobs and trees. The old shape — one cat-file -e "${tip}^{commit}" whose failure
+    // WAS the skip — must not return.
+    await baseRepo()
+    await gates()
+    const hook = await prePush()
+    expect(hook).toContain('tip_type=$(git cat-file -t "$tip" 2>/dev/null) || tip_type=""')
+    expect(hook).toContain("cannot read pushed object")
+    expect(hook).toContain("cannot read what")
+    expect(hook).toContain('peeled=$(git rev-parse --verify "${tip}^{}" 2>/dev/null)')
+    expect(hook).not.toContain('cat-file -e "${tip}^{commit}"')
   })
 
   it("PINNED: distinct-case tree entries cannot write one destination or ride a symlink out of the audit tree", async (ctx) => {
