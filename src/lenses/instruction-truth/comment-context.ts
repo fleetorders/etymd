@@ -76,8 +76,9 @@ function bareEnumeration(before: string, after: string): boolean {
   // A Markdown link destination — "](" directly in front of the mention, the link's text
   // closed behind it — is a reference wearing brackets, not a bracketed enumeration: the
   // paren holds only the destination itself, which is exactly the shape the bare-bracket
-  // rule mistakes for an appositive example ("Read [the decision record](DECISIONS.md)"
-  // read as an example, its dangling reference never flagged). The paren is not an
+  // rule mistakes for an appositive example (a "Read [the decision record](<file>)" whose
+  // destination is missing — read as an example, its dangling reference never flagged).
+  // The paren is not an
   // enumeration bracket then; the dash rule still applies on its own.
   const parenIsLinkDestination = /\]\(\s*$/.test(before)
   const paren = before.lastIndexOf("(")
