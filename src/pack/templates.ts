@@ -1687,7 +1687,8 @@ if [ -n "$etymd_bin" ]; then
       # materialised tree that entry can be a tracked SYMLINK carrying the write outside
       # the tree this gate built, onto files the developer owns. The tree is throwaway:
       # nothing legitimate is ever written into it, so the audit runs under the engine's
-      # read-only-root contract (the same one the fleet's guarded worktrees use).
+      # read-only-root contract — the shape any caller auditing a tree it must not modify
+      # needs.
       echo "› etymd audit --no-ledger --read-only-root --fail-on ${failOn} (at $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip"), the pushed tip)"
       if ! (cd "$wt" && PATH=$audit_path && export PATH && run_gate "$etymd_bin" audit --no-ledger --read-only-root --fail-on ${failOn}); then
         exit 1
