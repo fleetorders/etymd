@@ -719,6 +719,51 @@ exit 23
     expect(calls.length).toBeGreaterThan(0)
     for (const args of calls) expect(args).toContain("./scripts/eol-less")
   })
+
+  it("PINNED: a failed tree cleanup after passed checks leaves the named residue on disk", async () => {
+    // The branch promises the tree can be found and removed — and then exited into the
+    // subshell's own exit trap, which removed the scratch root in the same breath: the
+    // hook broke the promise its message had just made. The traps are now cleared BEFORE
+    // the message, so the scratch really survives. Only a stubbed rm failing exactly the
+    // per-commit tree (delegating the rest, the trap's root removal included) tells the
+    // two behaviours apart — a genuinely unremovable tree would fail inside the trap too.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    await stub("shellcheck", "#!/bin/sh\nexit 0\n")
+    await stub(
+      "rm",
+      [
+        "#!/bin/sh",
+        'case "$*" in',
+        '  (*"/commit."*) exit 1 ;;',
+        "esac",
+        'exec /bin/rm "$@"',
+        "",
+      ].join("\n"),
+    )
+    const env = await stubEnv()
+
+    const failure = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    ).then(
+      () => {
+        throw new Error("expected the failed cleanup to refuse the push")
+      },
+      (error) => error,
+    )
+    expect(failure.code).toBe(1)
+    expect(failure.stderr).toContain("could not remove the checked tree")
+    expect(failure.stderr).toContain("the tree is left in place for removal by hand")
+    const residue = failure.stderr.match(/could not remove the checked tree (\S+)/)?.[1] ?? ""
+    expect(residue).not.toBe("")
+    expect(existsSync(residue)).toBe(true)
+    // The scratch root survived with the tree (the trap was cleared, not re-aimed); take
+    // both out so the run leaves nothing behind in TMPDIR.
+    await fs.rm(path.dirname(residue), { recursive: true, force: true })
+  })
 })
 
 describe.skipIf(!existsSync(CLI))(
@@ -3378,11 +3423,14 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     expect(failure.stderr).toContain("stub: forced worktree add failure")
   })
 
-  it("PINNED: a failed cleanup after a passed audit names the tree and prints git's reason", async () => {
+  it("PINNED: a failed cleanup after a passed audit names the tree, git's reason, and the remedy", async () => {
     // The old success-path remove was `worktree remove --force "$wt" >/dev/null 2>&1 ||
     // exit 1` — checks all green, then a bare nonzero exit with no diagnosis at all. The
     // shellcheck cleanup branch got a naming message in the same era; this path now matches
-    // it: the tree, the audited tip, and git's stderr under the refusal.
+    // it: the tree, the audited tip, and git's stderr under the refusal. The remedy is
+    // named too, never run: the exit trap takes the scratch directory, but a failed remove
+    // leaves the worktree's registration under .git/worktrees, which nothing else mentions
+    // — git worktree list and git worktree prune are the user's to run, said out loud.
     await baseRepo()
     await write("scripts/run", "#!/bin/sh\necho ok\n")
     await commitAll("chore: script")
@@ -3415,6 +3463,23 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     expect(failure.stderr).toContain("could not remove the audited worktree")
     expect(failure.stderr).toContain("cleanup failed after the audit passed")
     expect(failure.stderr).toContain("stub: forced worktree remove failure")
+    expect(failure.stderr).toContain("git worktree list shows the leftover")
+    expect(failure.stderr).toContain("git worktree prune clears its metadata")
+  })
+
+  it("PINNED: the node_modules link comment names both sides of its trade", async () => {
+    // The block comment used to argue only the link's benefit (without it, every
+    // unresolvable command claim degrades to "unverifiable, skipped") and stay silent on
+    // the cost: claims resolve against TODAY'S install, so a tip whose dependencies differ
+    // can verify against binaries its commit never had. Both sides are now named, with the
+    // reason the cost is accepted — it is rare and self-corrects at the next install,
+    // while skipping the link would shrink the audit's command coverage on every push.
+    await baseRepo()
+    await gates()
+    const hook = await prePush()
+    expect(hook).toContain("TODAY'S install")
+    expect(hook).toContain("self-corrects at the next install")
+    expect(hook).toContain("coverage on every push")
   })
 
   it("PINNED: a committed node_modules path stays the commit's — no nested graft of the checkout's live tree", async () => {

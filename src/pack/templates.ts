@@ -1319,8 +1319,12 @@ if command -v shellcheck >/dev/null 2>&1; then
       fi
       rm -rf "$tree" || {
         # The checks passed; only the removal failed. A bare nonzero exit here read as a gate
-        # failure with no diagnosis — name the tree so the residue can be found and removed.
-        echo "✗ shellcheck: could not remove the checked tree $tree — cleanup failed after the checks ran; refusing the push" >&2
+        # failure with no diagnosis — and the exit trap would then delete the very residue
+        # this branch is about to name, making the message a promise the hook breaks itself.
+        # So the traps are cleared FIRST (the root scratch survives with the tree), and the
+        # message says what actually happens: the tree stays where it is, for removal by hand.
+        trap - 0 1 2 3 15
+        echo "✗ shellcheck: could not remove the checked tree $tree — cleanup failed after the checks ran; the tree is left in place for removal by hand; refusing the push" >&2
         exit 1
       }
     done
@@ -1424,10 +1428,13 @@ export function generatePrePushHook(
 # node_modules is linked into the audit tree (best effort — a committed node_modules path stays
 # the commit's), because a tree without it degrades every command claim the audit cannot resolve
 # to an installed binary into "unverifiable, skipped", and dead commands are exactly what this
-# gate exists to catch. The link cuts the other way too: a binary installed in this checkout
-# but absent from an older pushed tip's dependencies lets that tip's claim resolve — a narrow
-# case (pushing a tip that is not the checkout's HEAD), known and accepted rather than paid for
-# by skipping the link. hooksPath is neutralised for the materialisation
+# gate exists to catch. The link cuts the other way too: command claims resolve against
+# TODAY'S install, so a pushed tip whose dependencies differ from the checkout's — a binary
+# this checkout has and the tip never pinned, or a different version of one it did — can
+# verify against binaries its commit never had. The skew is the accepted side of the trade:
+# it is the rarer failure (a tip that is not the checkout's HEAD, an install refreshed ahead
+# of the commit) and it self-corrects at the next install, while skipping the link would
+# shrink the audit's command coverage on every push. hooksPath is neutralised for the materialisation
 # itself so no hook of the pushed tree runs as a side effect of this read; the audit inside
 # sees the repo's own config. The materialisation and the audit both run scrubbed (run_gate):
 # a child git inheriting git's exported names ignores the worktree it stands in, so read-tree
@@ -1696,12 +1703,18 @@ if [ -n "$etymd_bin" ]; then
       # The remove on the success path gets the shellcheck cleanup branch's own treatment:
       # the checks passed, and a cleanup that fails anyway refuses the push NAMING the tree
       # and the tip it audited, with git's stderr beside it — a bare nonzero exit after a
-      # green audit is a refusal nobody can act on. Run scrubbed like the materialisation:
-      # the trap's own remove (a silent best effort) hits the same hazard, and carries the
-      # source git dir as a flag for the same reason.
+      # green audit is a refusal nobody can act on. The refusal also names the remedy, not
+      # just the loss: the exit trap takes the scratch directory, but a worktree remove that
+      # failed leaves its registration under .git/worktrees, which nothing else in this hook
+      # mentions. git worktree list and git worktree prune are SAID to the user, never run
+      # here — the hook prunes nothing, for the reason the block comment gives (a prune would
+      # drop the registrations of the repo's other worktrees too). Run scrubbed like the
+      # materialisation: the trap's own remove (a silent best effort) hits the same hazard,
+      # and carries the source git dir as a flag for the same reason.
       if ! run_gate git --git-dir="$src_git_dir" -c core.hooksPath=/dev/null worktree remove --force "$wt" >/dev/null 2> "$audit_tmp/remove.err"; then
         echo "✗ etymd audit: could not remove the audited worktree $wt (tip $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip")) — cleanup failed after the audit passed; refusing the push; git's reason follows" >&2
         cat "$audit_tmp/remove.err" >&2
+        echo "  git worktree list shows the leftover; git worktree prune clears its metadata" >&2
         exit 1
       fi
       wt=""
