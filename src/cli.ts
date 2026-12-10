@@ -46,6 +46,14 @@ program
   )
   .option("--no-ledger", "read-only: do not persist the reconciled ledger")
   .option(
+    "--read-only-root",
+    "write nothing into the audited tree — not the ledger, not even the scan cache where .etymd already exists (the pre-push gate audits a throwaway materialised tip this way)",
+  )
+  .option(
+    "--fix",
+    "apply the mechanical fixes etymd owns (decision blocks into id order, whole blocks moved) before reporting; the audit re-runs on the fixed files",
+  )
+  .option(
     "--fail-on <tier>",
     "exit non-zero when findings at/above this tier exist (risk|gap|polish)",
   )
@@ -62,6 +70,8 @@ program
         truth: opts.truth,
         lens: opts.lens,
         noLedger: !opts.ledger,
+        readOnlyRoot: opts.readOnlyRoot,
+        fix: opts.fix,
         failOn: opts.failOn,
         upstream: opts.upstream,
       })
@@ -108,10 +118,14 @@ program
   .command("doctor")
   .description('Alias for `audit --truth` — "are the recorded instructions still true?"')
   .option("--json", "print findings as JSON")
+  .option(
+    "--upstream <remote>",
+    "fork's upstream remote: comments inherited from it are not checked — without it a fork's doctor flags inherited comments",
+  )
   .action((opts, cmd) =>
     action(async () => {
       const { run } = await import("./commands/doctor.js")
-      await run({ cwd: resolveCwd(cmd), json: opts.json })
+      await run({ cwd: resolveCwd(cmd), json: opts.json, upstream: opts.upstream })
     }),
   )
 

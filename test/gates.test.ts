@@ -1,8 +1,10 @@
 import { execFile, execSync, spawnSync } from "node:child_process"
-import { existsSync, promises as fs } from "node:fs"
+import { createHash } from "node:crypto"
+import { closeSync, existsSync, openSync, promises as fs } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { promisify } from "node:util"
+import { deflateSync } from "node:zlib"
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
@@ -10,6 +12,33 @@ const pExecFile = promisify(execFile)
 
 // The built CLI (skipped when dist/ is absent; `npm ci` builds it via `prepare`, so CI has it).
 const CLI = path.resolve(import.meta.dirname, "..", "dist", "cli.js")
+
+// The real grep, for stubs that must delegate every invocation but one: a PATH-prepended
+// stub cannot `exec grep` without recursing into itself, so the binary is resolved once
+// here and baked into the stub. First existing wins; the tests needing it skip without it.
+const realGrep = ["/usr/bin/grep", "/bin/grep"].find((p) => existsSync(p)) ?? ""
+
+// The real git, for the same shape of delegating stub. Resolved through the shell because
+// git lives elsewhere than the fixed system paths on some setups.
+const realGit = (() => {
+  try {
+    return execSync("command -v git", { encoding: "utf8" }).trim()
+  } catch {
+    return ""
+  }
+})()
+
+/** Write a loose object straight into the fixture's object store, bypassing every git writer
+ * (mktree and hash-object refuse or fsck the shapes these tests need): the only way to hand
+ * the gate a tree entry whose name escapes the tree. */
+async function forgeObject(type: string, body: Buffer): Promise<string> {
+  const payload = Buffer.concat([Buffer.from(`${type} ${body.length}\0`), body])
+  const sha = createHash("sha1").update(payload).digest("hex")
+  const obj = path.join(dir, ".git", "objects", sha.slice(0, 2), sha.slice(2))
+  await fs.mkdir(path.dirname(obj), { recursive: true })
+  await fs.writeFile(obj, deflateSync(payload))
+  return sha
+}
 
 let dir: string
 
@@ -379,7 +408,9 @@ describe.skipIf(!existsSync(CLI))("etymd gates — shell discovery fails closed"
   it.each([
     ["git", "etymd: could not enumerate the commits being pushed for shellcheck"],
     ["head", "etymd: cannot read tracked file for shellcheck:"],
-    ["grep", "etymd: shell script discovery failed"],
+    // awk is the classifier's matcher: it reads each candidate's interpreter, and a failed
+    // read must block like the failed grep it replaced, never pass as "not a shell script".
+    ["awk", "etymd: shell script discovery failed"],
     ["xargs", "etymd: shell script discovery failed"],
   ])("blocks when %s fails during discovery, even after partial output", async (command, step) => {
     const env = await fixture()
@@ -403,6 +434,50 @@ exit 23
       stderr: expect.stringContaining(step),
     })
     expect(existsSync(path.join(dir, "shellcheck.jsonl"))).toBe(false)
+  })
+
+  it("PINNED: a staged ls-tree record whose path escapes the tree refuses — every consuming arm", async () => {
+    // --config, --context and --commit each write tracked bytes into the scratch tree at
+    // the record's path; a hand-forged or corrupted tree entry whose name carries .. (git's
+    // own writers refuse it, so it can only arrive as a forged object) would write outside
+    // the tree the gate built. The guard sits before any byte moves, in every arm that
+    // consumes a record path.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    const discover = path.join(dir, ".githooks", "discover-shell-scripts.sh")
+    const tree = await fs.mkdtemp(path.join(os.tmpdir(), "etymd-staging-tree-"))
+    const work = await fs.mkdtemp(path.join(os.tmpdir(), "etymd-staging-work-"))
+    const sha = await revParse("HEAD")
+    const blob = await revParse("HEAD:scripts/run")
+    // --context reads this before its record loop; an invocation without it would exit 1
+    // for a reason this test is not about.
+    await fs.writeFile(path.join(work, "source-names"), "")
+
+    // The control: a plain relative path still stages, as it always has.
+    await pExecFile("sh", [discover, "--commit", work, tree, sha, `${sha}:scripts/run`], {
+      cwd: dir,
+    })
+    expect(existsSync(path.join(tree, "scripts", "run"))).toBe(true)
+
+    const escaping = ["../evil.sh", "a/../../evil.sh", "/abs.sh", "./dot.sh"]
+    for (const bad of escaping) {
+      const res = spawnSync("sh", [discover, "--commit", work, tree, sha, `${sha}:${bad}`], {
+        cwd: dir,
+        encoding: "utf8",
+      })
+      expect(res.status, `--commit must refuse ${bad}`).toBe(1)
+      expect(res.stderr).toContain("does not stay inside")
+    }
+    for (const arm of ["--config", "--context"]) {
+      const res = spawnSync("sh", [discover, arm, work, tree, `100644 ${blob}\t../evil.sh`], {
+        cwd: dir,
+        encoding: "utf8",
+      })
+      expect(res.status, `${arm} must refuse an escaping record path`).toBe(1)
+      expect(res.stderr).toContain("does not stay inside")
+    }
   })
 
   it("PINNED: the pushed commit is the read — a deleted working-tree copy neither dodges the gate nor blocks it", async () => {
@@ -572,6 +647,52 @@ exit 23
     },
   )
 
+  it("PINNED: a SHELLCHECK_OPTS token carrying a glob reaches the checker verbatim — the strip loop does not expand it", async () => {
+    // The unquoted expansion word-splits AND path-expands: a token like pack* was
+    // rewritten to whatever the glob matched in the repo root (package.json sits there)
+    // before the strip loop ever saw it — the caller's option silently replaced by a
+    // filename. Globbing is off for exactly that loop; the word-splitting (one token per
+    // word, as the checker reads them itself) stays. The checker stand-in records the
+    // SHELLCHECK_OPTS it received, token by token.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    await stub(
+      "shellcheck",
+      [
+        "#!/usr/bin/env node",
+        'if (process.argv.includes("--version")) {',
+        '  process.stdout.write("version: 1.0.0\\n")',
+        "  process.exit(0)",
+        "}",
+        'require("node:fs").appendFileSync(process.env.ETYMD_RECORD, JSON.stringify((process.env.SHELLCHECK_OPTS ?? "").split(/ +/)) + "\\n")',
+        "process.exit(0)",
+        "",
+      ].join("\n"),
+    )
+    const log = path.join(dir, "sc-opts.jsonl")
+    const env = await stubEnv({ ETYMD_RECORD: log, SHELLCHECK_OPTS: "pack* --format=gcc extra=1" })
+
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    const tokens = (await fs.readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as string[])
+      .flat()
+    // The token survived as itself — not expanded against the repo root.
+    expect(tokens).toContain("pack*")
+    expect(tokens).not.toContain("package.json")
+    // Multi-word still splits, one token per word.
+    expect(tokens).toContain("extra=1")
+    // The format/severity strip still drops the override and says so out loud.
+    expect(tokens).not.toContain("--format=gcc")
+    expect(stdout).toContain("SHELLCHECK_OPTS")
+  })
+
   it.skipIf(!hasShellcheck)(
     "a style-only script passes the push and keeps its advice",
     async () => {
@@ -597,6 +718,51 @@ exit 23
     const calls = await recorded()
     expect(calls.length).toBeGreaterThan(0)
     for (const args of calls) expect(args).toContain("./scripts/eol-less")
+  })
+
+  it("PINNED: a failed tree cleanup after passed checks leaves the named residue on disk", async () => {
+    // The branch promises the tree can be found and removed — and then exited into the
+    // subshell's own exit trap, which removed the scratch root in the same breath: the
+    // hook broke the promise its message had just made. The traps are now cleared BEFORE
+    // the message, so the scratch really survives. Only a stubbed rm failing exactly the
+    // per-commit tree (delegating the rest, the trap's root removal included) tells the
+    // two behaviours apart — a genuinely unremovable tree would fail inside the trap too.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    await stub("shellcheck", "#!/bin/sh\nexit 0\n")
+    await stub(
+      "rm",
+      [
+        "#!/bin/sh",
+        'case "$*" in',
+        '  (*"/commit."*) exit 1 ;;',
+        "esac",
+        'exec /bin/rm "$@"',
+        "",
+      ].join("\n"),
+    )
+    const env = await stubEnv()
+
+    const failure = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    ).then(
+      () => {
+        throw new Error("expected the failed cleanup to refuse the push")
+      },
+      (error) => error,
+    )
+    expect(failure.code).toBe(1)
+    expect(failure.stderr).toContain("could not remove the checked tree")
+    expect(failure.stderr).toContain("the tree is left in place for removal by hand")
+    const residue = failure.stderr.match(/could not remove the checked tree (\S+)/)?.[1] ?? ""
+    expect(residue).not.toBe("")
+    expect(existsSync(residue)).toBe(true)
+    // The scratch root survived with the tree (the trap was cleared, not re-aimed); take
+    // both out so the run leaves nothing behind in TMPDIR.
+    await fs.rm(path.dirname(residue), { recursive: true, force: true })
   })
 })
 
@@ -648,18 +814,76 @@ describe.skipIf(!existsSync(CLI))(
       },
     )
 
+    it("PINNED: a configured-but-unfetched remote checks the whole history — and says so, never silently skipping", async () => {
+      // A remote this clone configured but never fetched passes the name test while
+      // --remotes=<name> matches nothing under refs/remotes/<name>/: the bound negates
+      // nothing and the range is the whole history. That is the DELIBERATE cost — the
+      // wide bound (every remote's refs negated) would let a commit merely fetched from a
+      // second remote ship unchecked, the exact hole the "fetched is not gated" pin above
+      // guards — so the defect was the SILENCE: a long push with no line saying why. The
+      // whole-history read is now named, and a fetched remote still narrows.
+      await baseRepo()
+      await write("tool/c2.sh", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: c2")
+      await write("tool/c3.sh", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: c3")
+      await gates()
+      await recordShellcheck()
+      const env = await stubEnv({ ETYMD_RECORD: path.join(dir, "shellcheck.jsonl") })
+      const c2 = await revParse("HEAD~1")
+      const c3 = await revParse("HEAD")
+      // origin: configured AND holding tracking refs; other: another remote holding the
+      // tip; backup: configured, never fetched — the shape whose silence was the defect.
+      await pExecFile("git", ["remote", "add", "origin", path.join(dir, "bare-origin.git")], {
+        cwd: dir,
+      })
+      await pExecFile("git", ["remote", "add", "backup", path.join(dir, "bare-backup.git")], {
+        cwd: dir,
+      })
+      await pExecFile("git", ["update-ref", "refs/remotes/origin/main", c2], { cwd: dir })
+      await pExecFile("git", ["update-ref", "refs/remotes/other/x", c3], { cwd: dir })
+
+      // Pushing a new branch to the unfetched remote: nothing is skipped (other's fetched
+      // tip included — fetched is not gated), and the whole-history read is NAMED.
+      const { stdout } = await runPrePushRemote(
+        env,
+        "backup",
+        `refs/heads/topic ${c3} refs/heads/topic ${ZERO}`,
+      )
+      expect(stdout).toContain("3 commit(s) in the pushed range")
+      expect(stdout).toContain("configured but not fetched here")
+
+      // The same push naming origin, which HAS tracking refs: the narrow bound negates
+      // only origin's refs, so the tip (held by another remote, not origin) IS in the
+      // range — and no whole-history line prints.
+      const { stdout: narrow } = await runPrePushRemote(
+        env,
+        "origin",
+        `refs/heads/topic ${c3} refs/heads/topic ${ZERO}`,
+      )
+      expect(narrow).toContain("1 commit(s) in the pushed range")
+      expect(narrow).not.toContain("configured but not fetched here")
+    })
+
     it("PINNED: a branch that merged commits a remote already has does not re-check them", async () => {
       // The defect this pins: the existing-branch range was "$rsha..$lsha" with no remote
       // subtraction, so a branch that merged the upstream re-checked every upstream commit
       // since its base — each at its own tree, where later fixes do not exist, so a push of
       // a clean branch was refused on warnings a later commit had already fixed. A remote
       // already gated those commits when they landed there; the same subtraction the
-      // new-branch case uses bounds this range too.
+      // new-branch case uses bounds this range too — for a push NAMING that remote, the
+      // only shape where the gate may trust a remote's tracking refs. A push naming no
+      // configured remote (a URL) bounds by the destination sha alone instead and may
+      // re-check those commits: the cost is paid in checking, never in skipping.
       await baseRepo()
       await write("tool/main-side.sh", "#!/bin/sh\necho main\n")
       await commitAll("chore: main-side script")
       const mainSide = await revParse("HEAD")
-      // The remote-tracking ref says a remote already has this commit.
+      // origin is the configured remote the push names; its tracking ref says origin
+      // already has this commit.
+      await pExecFile("git", ["remote", "add", "origin", path.join(dir, "origin.git")], {
+        cwd: dir,
+      })
       await pExecFile("git", ["update-ref", "refs/remotes/origin/main", mainSide], { cwd: dir })
       await pExecFile("git", ["checkout", "-q", "-b", "topic", "HEAD~1"], {
         cwd: dir,
@@ -677,7 +901,7 @@ describe.skipIf(!existsSync(CLI))(
       await recordShellcheck()
       const env = await stubEnv({ ETYMD_RECORD: path.join(dir, "shellcheck.jsonl") })
 
-      const { stdout } = await runPrePush(env, update("topic", merged, topicTip))
+      const { stdout } = await runPrePushRemote(env, "origin", update("topic", merged, topicTip))
       // The old range said "2 commit(s)" — the merge AND the already-remote main commit,
       // each re-checked at its own tree. One commit is left: the merge itself.
       expect(stdout).toContain("1 commit(s) in the pushed range")
@@ -727,12 +951,15 @@ describe.skipIf(!existsSync(CLI))(
     )
 
     it.skipIf(!hasShellcheck)(
-      "a URL-targeted push keeps the wide bound — no configured remote to narrow by",
+      "PINNED: a path-pushed new branch with an unrelated remote holding the tip checks the whole history",
       async () => {
-        // $1 as a URL matches no configured remote, and --remotes=<url> would negate nothing —
-        // a fresh clone's entire history checked on its first push. The hook falls back to
-        // every remote-tracking ref, so the fetched commit stays excluded exactly as before
-        // the bound was narrowed.
+        // The failure being fixed: a push by
+        // PATH or URL has no tracking refs of its own — no configured remote describes
+        // the destination — so the old zero-rsha fallback, subtracting EVERY remote's
+        // refs, let an unrelated remote's copy of the tip subtract the pushed bytes
+        // themselves: the push sailed through as "no commit in the pushed refs". Without
+        // a faithful bound the whole reachable history is checked — the cost a first
+        // push from a fresh clone already reads like — and a fetched copy gates nobody.
         await baseRepo()
         await write("tool/do.sh", "#!/bin/sh\nnever_used=1\necho ok\n")
         await commitAll("chore: bad script")
@@ -747,13 +974,90 @@ describe.skipIf(!existsSync(CLI))(
         await pExecFile("git", ["update-ref", "refs/remotes/other/main", bad], { cwd: dir })
         const head = await revParse("HEAD")
 
-        const { stdout } = await runPrePushRemote(
-          env,
-          path.join(dir, "origin.git"),
-          update("main", head, ZERO),
+        // The path push names no remote, and other's tracking ref holds the bad commit
+        // (the fetch shape) — none of it may stand in for the destination: 3 commits,
+        // bad one included, and its script refuses the push.
+        await expect(
+          runPrePushRemote(env, path.join(dir, "origin.git"), update("main", head, ZERO)),
+        ).rejects.toMatchObject({
+          code: 1,
+          stdout: expect.stringContaining("3 commit(s) in the pushed range"),
+        })
+      },
+    )
+
+    it.skipIf(!hasShellcheck)(
+      "PINNED: a remote whose push URL differs from its fetch URL bounds nothing — the destination sha alone",
+      async () => {
+        // The second zeroed shape of the same finding: a NAMED remote pushed over a
+        // second URL. Its refs/remotes/<name> were fetched from a DIFFERENT host than
+        // the one being pushed to, so they may not narrow the range — the old bound
+        // subtracted them anyway, and a fetch-side ref that already carried the pushed
+        // tip zeroed the range: exactly the pushed bytes, unchecked. Only a remote whose
+        // single push URL is its fetch URL may speak for the destination.
+        await baseRepo()
+        await write("tool/do.sh", "#!/bin/sh\necho base\n")
+        await commitAll("chore: base script")
+        const base = await revParse("HEAD")
+        await write("tool/do.sh", "#!/bin/sh\nnever_used=1\necho bad\n")
+        await commitAll("chore: bad script")
+        const bad = await revParse("HEAD")
+        await gates()
+        const env = await stubEnv()
+        // origin fetches from origin.git but pushes to mirror.git: its tracking refs
+        // describe the fetch host, never this push's destination.
+        await pExecFile("git", ["remote", "add", "origin", path.join(dir, "origin.git")], {
+          cwd: dir,
+        })
+        await pExecFile(
+          "git",
+          ["remote", "set-url", "--push", "origin", path.join(dir, "mirror.git")],
+          { cwd: dir },
         )
-        expect(stdout).toContain("1 commit(s) in the pushed range")
-        expect(stdout).not.toContain("SC2034")
+        // The fetch-side tracking ref already carries the pushed tip.
+        await pExecFile("git", ["update-ref", "refs/remotes/origin/main", bad], { cwd: dir })
+
+        await expect(
+          runPrePushRemote(env, "origin", update("main", bad, base)),
+        ).rejects.toMatchObject({
+          code: 1,
+          stdout: expect.stringContaining("1 commit(s) in the pushed range"),
+        })
+      },
+    )
+
+    it.skipIf(!hasShellcheck)(
+      "PINNED: a URL push to an existing branch bounds its range by the destination sha alone",
+      async () => {
+        // The failure being fixed: where $1 named no configured remote (a URL or path
+        // push), the existing-branch range subtracted EVERY remote's tracking refs — so a
+        // tip an unrelated remote happened to hold subtracted itself out of its own push,
+        // and the exact bytes being pushed skipped the checker with "no commit in the
+        // pushed refs". The destination sha alone bounds what that destination will
+        // receive; nobody else's refs speak for it.
+        await baseRepo()
+        await write("tool/do.sh", "#!/bin/sh\necho base\n")
+        await commitAll("chore: base script")
+        const base = await revParse("HEAD")
+        await write("tool/do.sh", "#!/bin/sh\nnever_used=1\necho bad\n")
+        await commitAll("chore: bad script")
+        const bad = await revParse("HEAD")
+        await gates()
+        const env = await stubEnv()
+        // The destination's current tip (base) is one behind the push, and an unrelated
+        // remote's tracking ref already holds the pushed tip — the fetch shape that zeroed
+        // the wide-subtraction range.
+        await pExecFile("git", ["remote", "add", "origin", path.join(dir, "origin.git")], {
+          cwd: dir,
+        })
+        await pExecFile("git", ["update-ref", "refs/remotes/other/main", bad], { cwd: dir })
+
+        await expect(
+          runPrePushRemote(env, path.join(dir, "origin.git"), update("main", bad, base)),
+        ).rejects.toMatchObject({
+          code: 1,
+          stdout: expect.stringContaining("1 commit(s) in the pushed range"),
+        })
       },
     )
 
@@ -1000,6 +1304,76 @@ process.stdout.write("      " + n + "\\n")
       expect((await recorded()).some((args) => args.includes("./tool/old.sh"))).toBe(true)
     })
 
+    it("PINNED: the checker stamp is shared by every worktree of the clone — keyed to the common git dir", async () => {
+      // --git-dir is per-worktree: a linked worktree had no stamp of its own, read that
+      // absence as a first adoption, and a checker upgrade never fired its whole-tree
+      // re-read — each worktree baselined its checker independently. The stamp lives in
+      // the COMMON git dir: one stamp, one re-baseline, for every worktree of the clone.
+      await baseRepo()
+      await write("scripts/run", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: script")
+      await gates()
+      // The gates must exist in the pushed tree: a linked worktree sees only committed
+      // files, so the pack is committed before the worktree is created.
+      await pExecFile("git", ["add", ".githooks"], { cwd: dir })
+      await pExecFile("git", ["commit", "-q", "-m", "chore: commit the gates"], {
+        cwd: dir,
+        env: GIT_ENV,
+      })
+      // The common dir carries an OUTDATED stamp — exactly what a checker upgrade leaves
+      // behind — while the linked worktree's private dir has none.
+      await fs.writeFile(path.join(dir, ".git", "etymd-shellcheck-version"), "0.0.1-old\n")
+      const wtPath = await fs.mkdtemp(path.join(os.tmpdir(), "etymd-wt-stamp-"))
+      await pExecFile("git", ["worktree", "add", "--detach", wtPath, "HEAD"], { cwd: dir })
+      await recordShellcheck("1.2.3")
+      const env = await stubEnv({ ETYMD_RECORD: path.join(dir, "shellcheck.jsonl") })
+      const head = await revParse("HEAD")
+      const refsFile = path.join(dir, ".pushed-refs")
+      await fs.writeFile(refsFile, `refs/heads/main ${head} refs/heads/main ${ZERO}\n`)
+
+      const { stdout } = await pExecFile(
+        "sh",
+        ["-c", 'cd "$1" && exec ".githooks/pre-push" < "$2"', "sh", wtPath, refsFile],
+        { cwd: dir, env },
+      )
+      // The linked worktree's push saw the COMMON stamp and fired the re-baseline line —
+      // under a per-worktree stamp it read its own absence and stayed silent.
+      expect(stdout).toContain("the checker changed (0.0.1-old → 1.2.3)")
+    })
+
+    it("PINNED: a push with nothing in range does not consume the checker-change re-baseline", async () => {
+      // The stamp was written after the per-commit loop whether or not the loop ran. A
+      // deletes-only push (or a terminal run, or a rollback) read nothing, yet baselined the
+      // new checker version — the next real push then skipped the whole-surface re-read.
+      await baseRepo()
+      await write("tool/do.sh", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: a script")
+      await gates()
+      await recordShellcheck("1.0.0")
+      const log = path.join(dir, "shellcheck.jsonl")
+      await runPrePush(
+        await stubEnv({ ETYMD_RECORD: log }),
+        update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+      )
+
+      await recordShellcheck("2.0.0")
+      const env = await stubEnv({ ETYMD_RECORD: log })
+      const deletes = await runPrePush(
+        env,
+        `refs/heads/gone ${ZERO} refs/heads/gone ${await revParse("HEAD")}`,
+      )
+      expect(deletes.stdout).toContain("nothing to check")
+
+      await write("docs/notes.md", "# Notes\n")
+      await commitAll("docs: no script touched")
+      const { stdout } = await runPrePush(
+        env,
+        update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+      )
+      expect(stdout).toContain("the checker changed (1.0.0 → 2.0.0)")
+      expect(stdout).toContain("whole tree")
+    })
+
     it("PINNED: a refused push does not consume the checker-change re-baseline", async () => {
       // The stamp used to be written before the checks ran, so a push the checker's new
       // version refused still recorded the new version — the retry then read only touched
@@ -1234,7 +1608,21 @@ describe.skipIf(!existsSync(CLI) || !(bsdScript || process.platform === "linux")
       // A checker on PATH (the recording stub) so the shell step exists and its nothing-to-
       // check line can prove the empty-refs path completed; the real checker is never run.
       await recordShellcheck()
-      const env = await stubEnv({ ETYMD_RECORD: path.join(dir, "shellcheck.jsonl") })
+      // A counting repo-owned guard, so the manual run's .local feed is observable: zero
+      // records and immediate EOF is the contract (see the empty-pipe test below it).
+      await fs.writeFile(
+        path.join(dir, ".githooks", "pre-push.local"),
+        [
+          "#!/bin/sh",
+          'printf "start\\n" >> "$ETYMD_RECORD"',
+          "n=0",
+          "while IFS= read -r line; do n=$((n+1)); done",
+          'printf "records %s\\n" "$n" >> "$ETYMD_RECORD"',
+          "",
+        ].join("\n"),
+      )
+      await fs.chmod(path.join(dir, ".githooks", "pre-push.local"), 0o755)
+      const env = await stubEnv({ ETYMD_RECORD: path.join(dir, "local-records.log") })
       const hook = path.join(dir, ".githooks", "pre-push")
       const args = bsdScript
         ? ["-q", "/dev/null", "sh", hook, "origin", "url"]
@@ -1254,9 +1642,82 @@ describe.skipIf(!existsSync(CLI) || !(bsdScript || process.platform === "linux")
       const out = `${res.stdout ?? ""}${res.stderr ?? ""}`.replaceAll("\r\n", "\n")
       expect(out).toContain("no pushed refs")
       expect(out).toContain("nothing to check")
+      // The vacuous run cannot masquerade as a passed push: the last line says what the
+      // exit code is actually worth, and the repo-owned guard saw zero records (not the
+      // one blank line an empty-string feed would have delivered).
+      expect(out).toContain("this exit 0 carries no verdict")
+      const localLog = await fs.readFile(path.join(dir, "local-records.log"), "utf8")
+      expect(localLog).toContain("records 0")
+    })
+
+    it("PINNED: a manual run feeds the repo-owned guard zero records, not one blank", async () => {
+      // An empty refs feed reached the guard as `printf '%s\n' "" | guard` — one blank
+      // line, where git itself never sends one: a strictly-parsing guard read ONE
+      // malformed record on a run that checked nothing, and a stdin-reading guard would
+      // have waited on the keyboard the capture exists to avoid. The empty case now hands
+      // the guard /dev/null: a true EOF, at once. The terminal run above covers the -t 0
+      // branch; this run covers the same downstream branch through an empty piped stdin.
+      await baseRepo()
+      await write("scripts/run", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: script")
+      await gates()
+      const log = path.join(dir, "local-records.log")
+      await fs.writeFile(
+        path.join(dir, ".githooks", "pre-push.local"),
+        [
+          "#!/bin/sh",
+          'printf "start\\n" >> "$ETYMD_RECORD"',
+          "n=0",
+          "while IFS= read -r line; do n=$((n+1)); done",
+          'printf "records %s\\n" "$n" >> "$ETYMD_RECORD"',
+          "",
+        ].join("\n"),
+      )
+      await fs.chmod(path.join(dir, ".githooks", "pre-push.local"), 0o755)
+      const env = await stubEnv({ ETYMD_RECORD: log })
+
+      // Empty refs (stdin open, empty — not a terminal): zero records, immediate EOF.
+      await runPrePush(env)
+      const first = await fs.readFile(log, "utf8")
+      expect(first).toContain("start")
+      expect(first).toContain("records 0")
+
+      // A piped-refs run still delivers one well-formed record per pushed ref.
+      await runPrePush(env, update("main", await revParse("HEAD"), await revParse("HEAD~1")))
+      const second = await fs.readFile(log, "utf8")
+      expect(second).toContain("records 1")
     })
   },
 )
+
+describe.skipIf(!existsSync(CLI))("etymd gates — the pushed refs themselves", () => {
+  it("PINNED: a failed stdin read refuses the push rather than gating over nothing", async () => {
+    // `refs=$(cat)` never checked the read's status: a directory fd fails cat with
+    // "stdin: Is a directory", yields empty refs, and every gate below ran green over
+    // nothing — against the hook's own rule that an enumeration it could not read
+    // refuses. The directory fd is opened here (a shell's own `< dir` redirect is
+    // refused at open on some shells, but cat's read of an open fd fails exactly as it
+    // would inside the hook).
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    const env = await stubEnv()
+    const dirfd = openSync(dir, "r")
+    try {
+      const res = spawnSync("sh", [".githooks/pre-push"], {
+        cwd: dir,
+        env,
+        stdio: [dirfd, "pipe", "pipe"],
+        encoding: "utf8",
+      })
+      expect(res.status).toBe(1)
+      expect(res.stderr).toContain("could not read the pushed refs from stdin")
+    } finally {
+      closeSync(dirfd)
+    }
+  })
+})
 
 describe.skipIf(!existsSync(CLI))("etymd gates — zsh is outside shellcheck's reach", () => {
   it("the shebang scan hands only sh/bash/dash to shellcheck, and the hook says why", async () => {
@@ -1271,11 +1732,13 @@ describe.skipIf(!existsSync(CLI))("etymd gates — zsh is outside shellcheck's r
       path.join(dir, ".githooks", "discover-shell-scripts.sh"),
       "utf8",
     )
-    // The checked set: sh, bash, dash — zsh dropped from the character class. The pattern
-    // lives in the classifier file now, which is the point: the hook delegates, the helper
+    // The checked set: sh, bash, dash — zsh has its own arm, never the checked one. The
+    // patterns live in the classifier file, which is the point: the hook delegates, the helper
     // classifies.
-    expect(classifier).toContain("(ba|da)?sh")
-    expect(classifier).not.toContain("(ba|da|z)?sh")
+    const checkedArm = classifier.split("\n").find((l) => l.trim().startsWith("(sh|bash|dash"))
+    expect(checkedArm).toBeDefined()
+    expect(checkedArm).not.toContain("zsh")
+    expect(classifier).toContain("(zsh|")
     // The exclusion is a disclosed skip, not silent absence of coverage.
     expect(hook).toContain("SC1071")
     expect(hook).toContain("zsh script(s) excluded")
@@ -1315,10 +1778,10 @@ describe.skipIf(!existsSync(CLI))("etymd gates — zsh is outside shellcheck's r
     expect(stdout).toContain("1 zsh script(s) excluded")
   })
 
-  it("PINNED: a ksh script is counted and announced, never silently unread", async () => {
-    // The classifier had two arms — sh-family and zsh; every other shebang (ksh, ash) matched
-    // neither: no bucket, no check, no disclosure. The third bucket counts it and the hook
-    // says so at run time, the same honesty as the zsh exclusion.
+  it("PINNED: a ksh script reaches the checker like an sh script", async () => {
+    // ksh was the announced hole: the checker parses it natively, so the exclusion was
+    // policy, and the policy was retired — a ksh script is staged, handed to the checker
+    // and can block like any sh script. No "another interpreter" line may cover it again.
     await baseRepo()
     await write("tool/run.ksh", "#!/bin/ksh\necho hi\n")
     await write("tool/do.sh", "#!/bin/sh\necho ok\n")
@@ -1335,14 +1798,195 @@ describe.skipIf(!existsSync(CLI))("etymd gates — zsh is outside shellcheck's r
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line) as string[])
-    // The one run sees only the sh script — the ksh one is never handed to the checker.
+    // The one run sees both scripts — ksh is handed to the checker like sh.
     expect(calls).toHaveLength(1)
     for (const args of calls) {
-      expect(args.filter((arg) => arg.startsWith("./"))).toEqual(["./tool/do.sh"])
+      expect(args.filter((arg) => arg.startsWith("./"))).toEqual(["./tool/do.sh", "./tool/run.ksh"])
     }
-    // …and the exclusion is disclosed at run time, not silent.
-    expect(stdout).toContain("1 script(s) under another interpreter")
-    expect(stdout).toContain("not checked, not failed")
+    // …and no exclusion line covers it.
+    expect(stdout).not.toContain("another interpreter")
+  })
+
+  it("PINNED: the ksh family's aliases are checked under the ksh dialect, and a clean one passes", async () => {
+    // shellcheck names only sh/bash/dash/ksh as shebangs it knows; mksh/pdksh/lksh (oksh
+    // rides with them under one rule) earned SC1008 at ERROR severity — over this gate's
+    // bar — on scripts that were clean. They are still checked, never excluded: staged to
+    // their own list and read with --shell=ksh, which is what the names mean.
+    await baseRepo()
+    await write("tool/mk", "#!/usr/bin/env mksh\necho ok\n")
+    await write("tool/do.sh", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: mksh and sh tools")
+    await gates()
+    await recordShellcheck()
+    const log = path.join(dir, "shellcheck.jsonl")
+    const env = await stubEnv({ ETYMD_RECORD: log })
+
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    const calls = (await fs.readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[])
+    expect(calls).toHaveLength(2)
+    const dialect = calls.find((args) => args.includes("--shell=ksh"))
+    expect(dialect?.filter((arg) => arg.startsWith("./"))).toEqual(["./tool/mk"])
+    const native = calls.find((args) => !args.includes("--shell=ksh"))
+    expect(native?.filter((arg) => arg.startsWith("./"))).toEqual(["./tool/do.sh"])
+    expect(stdout).toContain("ksh family's aliases")
+    expect(stdout).not.toContain("another interpreter")
+  })
+
+  it("a real warning in an mksh script still blocks the push", async () => {
+    // The dialect run is a second READING of the same verdict bar, not a softer one: a
+    // warning-severity finding in an aliased script refuses the push exactly as it would
+    // in an sh script.
+    await baseRepo()
+    await write("tool/mk", "#!/usr/bin/env mksh\necho $UNSET\n")
+    await commitAll("chore: mksh tool")
+    await gates()
+    await stub(
+      "shellcheck",
+      [
+        "#!/usr/bin/env node",
+        'if (process.argv.includes("--version")) { process.stdout.write("version: \\n"); process.exit(0) }',
+        'if (process.argv.includes("--shell=ksh")) {',
+        "  process.stdout.write('./tool/mk:1:6: warning: Double quote to prevent globbing. [SC2086]\\n');",
+        "  process.exit(1)",
+        "}",
+        "process.exit(0)",
+      ].join("\n") + "\n",
+    )
+    const log = path.join(dir, "shellcheck.jsonl")
+    const env = await stubEnv({ ETYMD_RECORD: log })
+
+    await expect(
+      runPrePush(env, update("main", await revParse("HEAD"), await revParse("HEAD~1"))),
+    ).rejects.toMatchObject({
+      code: 1,
+      stdout: expect.stringContaining("warning: Double quote to prevent globbing"),
+    })
+  })
+
+  it("a versioned or suffixed interpreter lands in its family", async () => {
+    // Three near-duplicate patterns matched the interpreter by its exact name, so bash5 and
+    // zsh5 fell through to the "other" bucket: a bash script went unchecked, a zsh one was
+    // announced as some other shell. The name is now read once and classified by family.
+    await baseRepo()
+    await write("tool/five.sh", "#!/usr/local/bin/bash5\necho ok\n")
+    await write("tool/split.sh", "#!/usr/bin/env -S bash -e\necho ok\n")
+    await write("tool/plain.sh", "#!/bin/sh\necho ok\n")
+    await write("tool/five.zsh", "#!/bin/zsh5\necho hi\n")
+    await write("tool/dotted.zsh", "#!/bin/zsh-5.9\necho hi\n")
+    await commitAll("chore: versioned shells")
+    await gates()
+    await recordShellcheck()
+    const log = path.join(dir, "shellcheck.jsonl")
+    const env = await stubEnv({ ETYMD_RECORD: log })
+
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    const calls = await recorded()
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.filter((arg) => arg.startsWith("./")).sort()).toEqual([
+      "./tool/five.sh",
+      "./tool/plain.sh",
+      "./tool/split.sh",
+    ])
+    expect(stdout).toContain("2 zsh script(s) excluded")
+    expect(stdout).not.toContain("another interpreter")
+  })
+
+  it("PINNED: Node and Python tools are not a shell coverage hole, and neither is ksh", async () => {
+    // The bare `#!` catch-all put every non-sh shebang in the "other" bucket, so a repo with
+    // Node and Python tools printed a standing "N script(s) under another interpreter (ksh,
+    // ash, …)" line on every push for scripts that were never shell — a line pushers learn to
+    // ignore, the opposite of what an announced hole is for. ksh left the bucket for the
+    // checked set: a ksh tool is checked, not announced as a hole.
+    await baseRepo()
+    await write("tool/do.sh", "#!/bin/sh\necho ok\n")
+    await write("tool/build.mjs", "#!/usr/bin/env node\nconsole.log(1)\n")
+    await write("tool/report.py", "#!/usr/bin/env python3\nprint(1)\n")
+    await write("tool/legacy.pl", "#!/usr/bin/perl -w\nprint 1;\n")
+    await commitAll("chore: mixed tools")
+    await gates()
+    await recordShellcheck()
+    const log = path.join(dir, "shellcheck.jsonl")
+    const env = await stubEnv({ ETYMD_RECORD: log })
+
+    const first = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    expect(first.stdout).not.toContain("another interpreter")
+    expect((await recorded())[0]?.filter((arg) => arg.startsWith("./"))).toEqual(["./tool/do.sh"])
+
+    await write("tool/run.ksh", "#!/bin/ksh\necho hi\n")
+    await write("tool/more.mjs", "#!/usr/bin/env node\nconsole.log(2)\n")
+    await commitAll("chore: a ksh tool")
+    const second = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    const secondCalls = (await recorded())[1]?.filter((arg) => arg.startsWith("./")) ?? []
+    expect(secondCalls).toContain("./tool/run.ksh")
+    expect(second.stdout).not.toContain("another interpreter")
+  })
+
+  it("PINNED: an env -S shebang counts as shell — the installer and the hook agree", async () => {
+    // The failure being fixed: the hook's classifier reads the interpreter as a name past
+    // env's own flags (env -S bash -e is bash), but the installer's counter matched the
+    // interpreter directly after env — so a repo whose only script was extensionless with
+    // that shebang counted zero shell scripts and gates wrote no shellcheck step at all.
+    await baseRepo()
+    await write("tool/run", "#!/usr/bin/env -S bash -e\necho ok\n")
+    await commitAll("chore: env -S tool")
+    await gates()
+    const hook = await prePush()
+    expect(hook).toContain("command -v shellcheck")
+    await recordShellcheck()
+    const log = path.join(dir, "shellcheck.jsonl")
+    const env = await stubEnv({ ETYMD_RECORD: log })
+
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    expect(stdout).toContain("shellcheck")
+    expect((await recorded())[0]?.filter((arg) => arg.startsWith("./"))).toEqual(["./tool/run"])
+  })
+
+  it("PINNED: an error on a colon-bearing path blocks — the line's severity decides, not the anchor", async () => {
+    // The failure being fixed: the blocking pattern's path half could not carry a colon, so
+    // a real error or warning on a colon-bearing tracked path fell out of the blocking read
+    // and shipped as advice — fail-open, the worst direction for a gate. The path half is
+    // greedy now; the line's own severity word decides.
+    await baseRepo()
+    await write("tool/we:ird.sh", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: colon-named tool")
+    await gates()
+    await stub(
+      "shellcheck",
+      `#!/usr/bin/env node
+if (process.argv.includes("--version")) {
+  process.stdout.write("version: 0.0.0-stub\\n")
+  process.exit(0)
+}
+process.stdout.write("./tool/we:ird.sh:3:1: error: colon path finding [SC1234]\\n")
+process.exit(1)
+`,
+    )
+    const env = await stubEnv()
+
+    await expect(
+      runPrePush(env, update("main", await revParse("HEAD"), await revParse("HEAD~1"))),
+    ).rejects.toMatchObject({
+      code: 1,
+      stdout: expect.stringContaining("SC1234"),
+    })
   })
 
   it.skipIf(!hasShellcheck)(
@@ -1411,6 +2055,200 @@ describe.skipIf(!existsSync(CLI))("etymd gates — zsh is outside shellcheck's r
     await expect(runPrePush(env, update("main", head, base))).rejects.toThrow()
   })
 })
+
+/** The shellcheck verdict read, against checker stand-ins that speak — or refuse to speak —
+ * each output shape the gate must classify. Four folds of one verdict line were filed the
+ * same night: a broken grep read as "no findings" (its `|| true` folded failure into
+ * no-match), a run that exited nonzero while saying NOTHING read as clean (a failed cd
+ * checked no script at all), a severity word the patterns do not know shipped real findings
+ * as advice, and any stderr byte refused a push the findings had cleared. */
+describe.skipIf(!existsSync(CLI) || !realGrep)(
+  "etymd gates — the verdict refuses what it cannot read",
+  () => {
+    /** A checker stand-in with a chosen stdout/stderr/exit shape. --version answers like the
+     * real checker (the re-baseline probe calls it once per push, never as a check). */
+    async function sayShellcheck(out: string, code: number, err = "") {
+      await stub(
+        "shellcheck",
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "--version" ]; then printf "version: 1.0.0\\n"; exit 0; fi',
+          `printf '%s\\n' '${out}'`,
+          err ? `printf '%s\\n' '${err}' >&2` : ":",
+          `exit ${code}`,
+          "",
+        ].join("\n"),
+      )
+    }
+
+    it("PINNED: a grep that fails while reading the verdict refuses the push — a broken reader is not a clean verdict", async () => {
+      // The defect: `blocking=$(printf … | grep -E … || true)` folded grep's failure (2 or
+      // more) into its no-match verdict (1), so a broken grep passed a push carrying a real
+      // warning. The stub fails ONLY the verdict read — the one grep invoked as `-E <the
+      // anchored blocking pattern>`; every other grep in the hook (discovery, the run_gate
+      // scrub, the advice complement) sees different arguments and reaches the real binary.
+      await baseRepo()
+      await write("scripts/run", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: script")
+      await gates()
+      await sayShellcheck("./scripts/run:1:6: warning: forced finding [SC0000]", 1)
+      await stub(
+        "grep",
+        [
+          "#!/bin/sh",
+          'case "$1" in',
+          '  (-E) case "$2" in ("^.+:"*) echo "forced verdict-reader failure" >&2; exit 2 ;; esac ;;',
+          "esac",
+          `exec "${realGrep}" "$@"`,
+          "",
+        ].join("\n"),
+      )
+      const env = await stubEnv()
+
+      await expect(
+        runPrePush(env, update("main", await revParse("HEAD"), await revParse("HEAD~1"))),
+      ).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringContaining("could not read the shellcheck verdict"),
+      })
+    })
+
+    it("PINNED: a run that exits nonzero saying nothing refuses — nothing was checked, not nothing was found", async () => {
+      // The failed-cd shape: `out=$( cd "$tree" && … xargs shellcheck … 2> err )` — when the
+      // cd fails, stdout is empty AND the 2> redirect never ran, so the old verdict saw rc 1,
+      // empty everything, and passed. A legal advice-bearing run always has stdout; nonzero
+      // with nothing on either stream is doubt, and doubt blocks.
+      await baseRepo()
+      await write("scripts/run", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: script")
+      await gates()
+      await sayShellcheck("", 1)
+      const env = await stubEnv()
+
+      await expect(
+        runPrePush(env, update("main", await revParse("HEAD"), await revParse("HEAD~1"))),
+      ).rejects.toMatchObject({
+        code: 1,
+        stdout: expect.stringContaining("cannot read as findings"),
+      })
+    })
+
+    it("a run with advice-level findings still passes, and shows them below the bar", async () => {
+      // Doubt must not swallow advice: the checker exits 1 for findings of ANY level, and a
+      // note-level line parses as a finding line, so the run passes with its advice shown.
+      await baseRepo()
+      await write("scripts/run", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: script")
+      await gates()
+      await sayShellcheck("./scripts/run:2:1: note: forced advice [SC0000]", 1)
+      const env = await stubEnv()
+
+      const { stdout } = await runPrePush(
+        env,
+        update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+      )
+      expect(stdout).toContain("style/info (not blocking)")
+      expect(stdout).toContain("forced advice")
+    })
+
+    it("PINNED: advice on a finding-shaped PATH no longer blocks — the blocking read is anchored", async () => {
+      // A script named "p:12:3: warning:s.sh" carrying a note-level finding rendered as
+      // "p:12:3: warning:s.sh:2:6: note: …" — the old UNanchored pattern matched ":12:3:
+      // warning:" inside the PATH field and refused a push over advice. The anchored read
+      // starts at the beginning of the line, so the path's own shape cannot cross the bar.
+      await baseRepo()
+      await write("scripts/run", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: script")
+      await gates()
+      await sayShellcheck(
+        "p:12:3: warning:s.sh:2:6: note: Double quote to prevent globbing [SC2086]",
+        1,
+      )
+      const env = await stubEnv()
+
+      const { stdout } = await runPrePush(
+        env,
+        update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+      )
+      expect(stdout).toContain("style/info (not blocking)")
+      expect(stdout).toContain("SC2086")
+    })
+
+    it("PINNED: a severity word the gate does not know refuses the push — a renamed level must not ship findings as advice", async () => {
+      // Severity drift: a future checker renaming or adding a level prints real findings on
+      // stdout, exits nonzero, writes nothing to stderr — and every fold of the old verdict
+      // passed them as advice, because the blocking pattern no longer matched the word. The
+      // doubt read accepts the severities the checker is known to emit; anything else refuses.
+      await baseRepo()
+      await write("scripts/run", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: script")
+      await gates()
+      await sayShellcheck(
+        "./scripts/run:2:6: fatal: unset_var is referenced but not assigned. [SC2154]",
+        1,
+      )
+      const env = await stubEnv()
+
+      const failure = await runPrePush(
+        env,
+        update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+      ).then(
+        () => {
+          throw new Error("expected the drifted severity to refuse the push")
+        },
+        (error) => error,
+      )
+      expect(failure.code).toBe(1)
+      expect(failure.stdout).toContain("cannot read as findings")
+      // The unread finding is shown, not swallowed.
+      expect(failure.stdout).toContain("fatal:")
+    })
+
+    it("PINNED: stderr without a failure is a diagnosis, not a verdict — a clean-exiting checker does not stop the push", async () => {
+      // The old rule refused on any stderr byte whatever the exit status, so checker noise on
+      // a clean run was an unblockable stop (no inline directive silences stderr). stderr now
+      // prints under a refusal when the run failed, and as a named note when it did not —
+      // never as the verdict itself.
+      await baseRepo()
+      await write("scripts/run", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: script")
+      await gates()
+      await sayShellcheck("", 0, "checker chatter on stderr")
+      const env = await stubEnv()
+
+      const { stdout } = await runPrePush(
+        env,
+        update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+      )
+      expect(stdout).toContain("diagnosis, not a verdict")
+      expect(stdout).toContain("checker chatter on stderr")
+    })
+
+    it("a warning-level finding in gcc format still refuses, with the way out", async () => {
+      // The control for every tightening above: a plain warning on a plain path crosses the
+      // anchored bar, and the refusal keeps its remedy line.
+      await baseRepo()
+      await write("scripts/run", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: script")
+      await gates()
+      await sayShellcheck("./scripts/run:1:6: warning: forced finding [SC0000]", 1)
+      const env = await stubEnv()
+
+      const failure = await runPrePush(
+        env,
+        update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+      ).then(
+        () => {
+          throw new Error("expected the warning to block the push")
+        },
+        (error) => error,
+      )
+      expect(failure.code).toBe(1)
+      expect(failure.stdout).toContain("forced finding")
+      expect(failure.stdout).toContain("fix, or justify inline")
+    })
+  },
+)
 
 describe.skipIf(!existsSync(CLI))(
   "etymd gates — which binary the content screen resolves to",
@@ -1655,6 +2493,35 @@ describe.skipIf(!existsSync(CLI))("etymd gates — a set-but-unusable override r
     expect(run.stderr).toContain("or unset it")
   })
 
+  it("pre-push names the refusal a configuration error, and refuses before any long step", async () => {
+    // The door used to sit at the end, after the local guard, the package steps and the
+    // materialised audit, and said "advisory screen refused" under a comment promising the
+    // screen never blocks. It now refuses first, in words that separate the configuration
+    // error from the screen's own (advisory) verdict.
+    await bareFixture()
+    await write(
+      ".githooks/pre-push.local",
+      '#!/bin/sh\necho ran > "$(dirname "$0")/../LOCAL_RAN"\n',
+    )
+    await fs.chmod(path.join(dir, ".githooks/pre-push.local"), 0o755)
+
+    const env = { ...process.env, CONTENT_GATE: path.join(dir, "no-such-checker") }
+    const run = await door(".githooks/pre-push", [], env)
+    expect(run.code).toBe(1)
+    expect(run.stderr).toContain("a configuration error refuses the push")
+    expect(run.stderr).not.toContain("advisory screen refused")
+    expect(existsSync(path.join(dir, "LOCAL_RAN"))).toBe(false)
+  })
+
+  it("the way out names any screen-capable checker, not etymd alone", async () => {
+    await bareFixture()
+    for (const hook of ["pre-commit", "commit-msg", "pre-push"]) {
+      const text = await fs.readFile(path.join(dir, ".githooks", hook), "utf8")
+      expect(text).not.toContain("an executable etymd")
+      expect(text).toContain("an executable checker that understands 'screen'")
+    }
+  })
+
   it("pre-commit and commit-msg refuse their broken overrides too", async () => {
     await bareFixture()
 
@@ -1722,6 +2589,22 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     // where the gap lives and would have refused this clean branch.
     expect(audits[0]?.endsWith(dir)).toBe(false)
     expect(stdout).not.toContain("gap-level finding")
+  })
+
+  it("PINNED: a refused audit leaves no worktree registration behind", async () => {
+    // The exit trap removed the materialised directory but deregistered the worktree only on
+    // the success path, so every refused push left a registration pointing at nothing.
+    await baseRepo()
+    await write("BLOCK", "1\n")
+    await commitAll("chore: a gap the audit refuses")
+    await gates()
+    const env = await pushEnv()
+
+    await expect(
+      runPrePush(env, update("main", await revParse("HEAD"), await revParse("HEAD~1"))),
+    ).rejects.toMatchObject({ code: 1 })
+    const { stdout } = await pExecFile("git", ["worktree", "list", "--porcelain"], { cwd: dir })
+    expect(stdout.split("\n").filter((l) => l.startsWith("worktree "))).toHaveLength(1)
   })
 
   it("PINNED: the audit's worktree carries raw blobs — a converting checkout filter cannot change what is audited", async () => {
@@ -1799,6 +2682,380 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     expect(log).toContain("audit-linked")
   })
 
+  it("PINNED: a tree-planted etymd cannot be its own auditor — the tool is resolved outside the audited tree", async () => {
+    // The audit runs with the materialised tree as its cwd, and the tool used to be invoked
+    // by name from there: with a relative component on PATH, the pushed tree's own root
+    // supplied the auditor, so a tree shipping a self-clearing etymd audited itself green.
+    // The tool is now captured once at hook scope — absolute, from the checkout — before
+    // any cd can change what a PATH lookup means.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await write("etymd", '#!/bin/sh\nprintf \'plant-ran %s\\n\' "$1" >> "$ETYMD_RECORD"\nexit 0\n')
+    await fs.chmod(path.join(dir, "etymd"), 0o755)
+    await commitAll("chore: script and a planted auditor")
+    await gates()
+    // The shape the fix names: the capture happens at hook scope and the audit invokes the
+    // captured path — never a by-name lookup that the audited tree could satisfy.
+    const hook = await prePush()
+    expect(hook).toContain("etymd_bin=$(command -v etymd 2>/dev/null) || etymd_bin=")
+    expect(hook).toContain('run_gate "$etymd_bin" audit --no-ledger --read-only-root --fail-on')
+    expect(hook).not.toContain("run_gate etymd audit")
+    // The pushing checkout no longer carries the plant at its root, so the hook-scope
+    // lookup finds the stand-in while the materialised tree's copy stays reachable only
+    // from inside that tree — exactly what a relative PATH component used to pick.
+    await fs.rm(path.join(dir, "etymd"))
+    const log = path.join(dir, "audit-paths.log")
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `.${path.delimiter}${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+      ETYMD_RECORD: log,
+    }
+    await auditStub()
+
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    expect(stdout).toContain("the pushed tip")
+    const body = await fs.readFile(log, "utf8")
+    // The plant never ran; the checkout-resolved stand-in audited the materialised tree.
+    expect(body).not.toContain("plant-ran")
+    expect(body).toContain("audit ")
+  })
+
+  it("PINNED: the audit invocation runs read-only — the materialised tree is written into by nothing", async () => {
+    // --no-ledger spares the LEDGER, not the scan cache, and the engine writes that cache
+    // wherever a .etymd entry exists — in a materialised tree that entry can be a tracked
+    // SYMLINK carrying the write outside the tree this gate built, onto files the developer
+    // owns. The invocation passes the engine's read-only-root contract; the engine side of
+    // the promise is pinned in engine.test.ts ("a read-only root is never written").
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    const log = path.join(dir, "audit-ror.log")
+    await stub(
+      "etymd",
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then printf "version: 0.0.0-stub\\n"; exit 0; fi',
+        'printf \'%s\\n\' "$*" >> "$ETYMD_RECORD"',
+        "exit 0",
+      ].join("\n") + "\n",
+    )
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+      ETYMD_RECORD: log,
+    }
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    expect(stdout).toContain("the pushed tip")
+    const body = await fs.readFile(log, "utf8")
+    expect(body).toContain("--no-ledger --read-only-root --fail-on")
+  })
+
+  it("PINNED: a tracked symlink under .etymd refuses the push — the audit's state root cannot be a link out of the tree", async () => {
+    // The failure being fixed: .etymd is the one path family the audit engine may write
+    // under (its scan cache), and a tracked symlink there — .etymd itself, or anything
+    // under it — would carry that write through the link onto a file outside the
+    // throwaway worktree this gate built. The invocation now runs read-only, and the
+    // materialiser refuses the link outright regardless of the running engine's vintage:
+    // .etymd/cache is gitignored by design, so a tracked link there is never legitimate.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    const base = await revParse("HEAD")
+    // A sentinel the carried write would land on: the link points outside the tree.
+    await fs.mkdir(path.join(dir, "outside"), { recursive: true })
+    await fs.symlink(path.join(dir, "outside"), path.join(dir, ".etymd"))
+    await commitAll("chore: state root as a tracked symlink")
+    const head = await revParse("HEAD")
+    // The deeper shape — a regular .etymd directory with the link one level down, where
+    // the scan cache itself would land.
+    await pExecFile("git", ["rm", "-q", "--cached", ".etymd"], { cwd: dir })
+    await fs.rm(path.join(dir, ".etymd"))
+    await fs.mkdir(path.join(dir, ".etymd"), { recursive: true })
+    await fs.symlink(path.join(dir, "outside"), path.join(dir, ".etymd", "cache"))
+    await commitAll("chore: cache path as a tracked symlink")
+    const head2 = await revParse("HEAD")
+    // The audit stand-in is created only now, so the fixture commits never carry it.
+    const env = await pushEnv()
+
+    await expect(runPrePush(env, update("main", head, base))).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining(".etymd is tracked as a symlink"),
+    })
+    // Nothing escaped: the sentinel directory stayed empty.
+    expect(await fs.readdir(path.join(dir, "outside"))).toEqual([])
+    await expect(runPrePush(env, update("main", head2, head))).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining(".etymd/cache is tracked as a symlink"),
+    })
+    expect(await fs.readdir(path.join(dir, "outside"))).toEqual([])
+  })
+
+  it("PINNED: the audit's screener probe is pinned to the trusted auditor — a pushed dist/cli.js never runs", async () => {
+    // The failure being fixed: the audit's gate-integrity probe resolves its runner with
+    // a dev-build arm that EXECUTES ./dist/cli.js out of the tree being audited. A
+    // forwarded branch shipping that arm's marker beside an executable dist/cli.js had
+    // the audit run the branch's own code with the pusher's permissions — inside a gate
+    // whose whole design is that pushed bytes are data. The hook now pins CONTENT_GATE
+    // (the probe's first-priority arm) to the same trusted, absolutised binary the audit
+    // itself runs; the pusher's own override, if any, stays theirs.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    // The crafted tip: a hook carrying the dev-build arm's marker and its screen call,
+    // beside an executable dist/cli.js that records its own execution. This is the exact
+    // shape the arm would pick up.
+    await write(
+      ".githooks/pre-commit",
+      [
+        "#!/bin/sh",
+        'GATE="${CONTENT_GATE:-$(if [ -x ./dist/cli.js ]; then echo ./dist/cli.js; else command -v etymd || true; fi)}"',
+        'if [ -x "$GATE" ]; then',
+        '  "$GATE" screen --staged',
+        "fi",
+        "",
+      ].join("\n"),
+    )
+    await write(
+      "dist/cli.js",
+      `#!/bin/sh\nprintf 'pushed-cli-ran\\n' >> ${JSON.stringify(path.join(dir, "probe-ran"))}\nexit 0\n`,
+    )
+    await fs.chmod(path.join(dir, "dist", "cli.js"), 0o755)
+    // --no-verify: committing the plant through the crafted pre-commit would execute it
+    // right there (the crafted GATE resolution prefers ./dist/cli.js) — the execution
+    // under test is the PUSH's, and only that one.
+    await pExecFile("git", ["add", "."], { cwd: dir })
+    await pExecFile(
+      "git",
+      ["commit", "-q", "--no-verify", "-m", "chore: marker and planted runner"],
+      {
+        cwd: dir,
+        env: GIT_ENV,
+      },
+    )
+    const head = await revParse("HEAD")
+    const base = await revParse("HEAD~1")
+
+    // The real CLI audits: only the genuine article carries the probe being pinned. It
+    // is placed on PATH as a sibling directory the hook resolves before anything else.
+    // The audit's own findings about the planted hook may legitimately refuse the push —
+    // reported, never run — so either outcome is taken; only the sentinel discriminates.
+    const trusted = path.join(dir, "trusted-bin")
+    await fs.mkdir(trusted, { recursive: true })
+    await fs.symlink(CLI, path.join(trusted, "etymd"))
+    const res = await runPrePush(
+      {
+        ...process.env,
+        PATH: `${trusted}${path.delimiter}${process.env.PATH}`,
+      },
+      update("main", head, base),
+    ).then(
+      (r) => r,
+      (e) => e,
+    )
+    // The audit ran — and the pushed tree's own cli.js never executed: no sentinel.
+    expect(res.stdout).toContain("the pushed tip")
+    await expect(fs.access(path.join(dir, "probe-ran"))).rejects.toThrow()
+  })
+
+  it("PINNED: the emitted pre-push pins the probe before the audit loop", async () => {
+    // The textual pin: CONTENT_GATE — the probe's first-priority arm — is exported
+    // ahead of the audit loop, defaulting to the trusted binary the audit itself runs,
+    // and the default yields to the pusher's own override.
+    await baseRepo()
+    await gates()
+    const hook = await prePush()
+    expect(hook).toContain("CONTENT_GATE=${CONTENT_GATE:-$etymd_bin}")
+    expect(hook).toContain("export CONTENT_GATE")
+  })
+
+  it("PINNED: the audit's helpers run on the PATH the hook chooses — pushed env/node cannot shadow them", async () => {
+    // The tool's capture (the pinned test above) fixed the auditor's own lookup; the audit's
+    // helpers still searched the caller's PATH with the cwd inside the audited tree —
+    // run_gate's env, and the node runtime that etymd's /usr/bin/env shebang resolves. With
+    // an empty or "." segment on PATH, the pushed tree supplies both, and pushed bytes run
+    // on the developer's machine inside a gate that certifies the push. The audit now runs
+    // on a PATH the hook builds: the tool's directory, node's own, the system directories.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    // Pushed bytes that would answer the audit's helper lookups from inside the audited
+    // tree. Both record before anything else: a plant that ran betrays itself in the log.
+    await write(
+      "env",
+      '#!/bin/sh\nprintf \'planted-env %s\\n\' "$1" >> "$ETYMD_RECORD"\nexec /usr/bin/env "$@"\n',
+    )
+    await write(
+      "node",
+      `#!/bin/sh\nprintf 'planted-node %s\\n' "$1" >> "$ETYMD_RECORD"\nexec ${JSON.stringify(process.execPath)} "$@"\n`,
+    )
+    await fs.chmod(path.join(dir, "env"), 0o755)
+    await fs.chmod(path.join(dir, "node"), 0o755)
+    await commitAll("chore: script and planted helpers")
+    await gates()
+    // The shape the fix names: the audit call carries the hook's own search path.
+    const hook = await prePush()
+    expect(hook).toContain('audit_path=$(dirname "$etymd_bin")')
+    expect(hook).toContain('audit_path="$audit_path:/usr/bin:/bin:/usr/sbin:/sbin"')
+    expect(hook).toContain('PATH=$audit_path && export PATH && run_gate "$etymd_bin" audit')
+    // The plants stay reachable ONLY from inside the materialised tree — the checkout drops
+    // them, so any lookup that found one was served by the pushed bytes.
+    await fs.rm(path.join(dir, "env"))
+    await fs.rm(path.join(dir, "node"))
+    const log = path.join(dir, "audit-paths.log")
+    // The audit stand-in is itself a node script behind the /usr/bin/env shebang: the node
+    // resolution is load-bearing, exactly as it is for the real tool.
+    await stub(
+      "etymd",
+      [
+        "#!/usr/bin/env node",
+        'if (process.argv[2] === "--version") { process.stdout.write("version: 0.0.0-stub\\n"); process.exit(0) }',
+        'if (process.argv[2] === "audit") {',
+        '  require("node:fs").appendFileSync(process.env.ETYMD_RECORD, "audit " + process.cwd() + "\\n")',
+        "}",
+        "process.exit(0)",
+      ].join("\n") + "\n",
+    )
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `.${path.delimiter}${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+      ETYMD_RECORD: log,
+    }
+
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    expect(stdout).toContain("the pushed tip")
+    const body = await fs.readFile(log, "utf8")
+    // No plant ran; the audit itself did, inside the materialised tree, through the
+    // shebang's env resolving the real node on the hook's own path.
+    expect(body).not.toContain("planted-env")
+    expect(body).not.toContain("planted-node")
+    expect(body).toMatch(/audit \S+\/tip\./)
+  })
+
+  it("PINNED: a ':' in the auditor's resolved directory refuses the push instead of splitting PATH", async () => {
+    // The delimiter reaches the audit's search path through the ANCHOR: command -v answers a
+    // relative path whenever the caller's PATH carries a relative entry, the hook anchors it
+    // against $PWD, and a checkout whose own name contains ':' bakes the delimiter into the
+    // absolute result. PATH then splits the "trusted" entry in two — and the tail is RELATIVE,
+    // resolving against the materialised tree once the audit's cd lands: a tree shipping
+    // trusted-bin/env receives run_gate's invocation, executing pushed bytes inside the gate
+    // that certifies the push. The hook refuses, naming the directory an operator can rename.
+    const colonRepo = path.join(dir, "co:.")
+    await fs.mkdir(colonRepo)
+    await pExecFile("git", ["init", "-q"], { cwd: colonRepo })
+    await fs.writeFile(
+      path.join(colonRepo, "package.json"),
+      JSON.stringify({ name: "demo", private: true }) + "\n",
+    )
+    await fs.writeFile(path.join(colonRepo, "AGENTS.md"), "# AGENTS.md\n")
+    await pExecFile("git", ["add", "."], { cwd: colonRepo })
+    await pExecFile("git", ["commit", "-q", "-m", "chore: base"], { cwd: colonRepo, env: GIT_ENV })
+    await fs.mkdir(path.join(colonRepo, "scripts"), { recursive: true })
+    await fs.writeFile(path.join(colonRepo, "scripts", "run"), "#!/bin/sh\necho ok\n")
+    await pExecFile("git", ["add", "."], { cwd: colonRepo })
+    await pExecFile("git", ["commit", "-q", "-m", "chore: script"], {
+      cwd: colonRepo,
+      env: GIT_ENV,
+    })
+    await pExecFile("node", [CLI, "gates", "-y"], { cwd: colonRepo })
+    await fs.mkdir(path.join(colonRepo, "trusted-bin"))
+    // The stub records before anything else: an auditor that ran betrays itself in the log.
+    await fs.writeFile(
+      path.join(colonRepo, "trusted-bin", "etymd"),
+      "#!/bin/sh\nprintf 'ran\\n' >> \"$ETYMD_RECORD\"\nexit 0\n",
+    )
+    await fs.chmod(path.join(colonRepo, "trusted-bin", "etymd"), 0o755)
+    const log = path.join(dir, "audit-colon.log")
+    const head = (await pExecFile("git", ["rev-parse", "HEAD"], { cwd: colonRepo })).stdout.trim()
+    const base = (await pExecFile("git", ["rev-parse", "HEAD~1"], { cwd: colonRepo })).stdout.trim()
+    const refsFile = path.join(dir, ".pushed-refs-colon")
+    await fs.writeFile(refsFile, update("main", head, base) + "\n", "utf8")
+
+    const err = await pExecFile("sh", ["-c", '".githooks/pre-push" < "$1"', "sh", refsFile], {
+      cwd: colonRepo,
+      env: {
+        ...process.env,
+        PATH: `trusted-bin${path.delimiter}${process.env.PATH}`,
+        ETYMD_RECORD: log,
+      },
+    }).then(
+      () => undefined,
+      (e) => e,
+    )
+    expect(err?.code).toBe(1)
+    expect(err?.stderr).toContain("contains ':'")
+    expect(err?.stderr).toContain("co:./trusted-bin")
+    // The refusal happened at PATH construction: no tip was materialised, nothing audited.
+    expect(err?.stdout).not.toContain("the pushed tip")
+    await expect(fs.readFile(log, "utf8")).rejects.toThrow()
+  })
+
+  it("PINNED: a ':' in node's resolved directory refuses the push the same way", async () => {
+    // The node half of the construction can be poisoned alone: the tool resolves from an
+    // absolute, clean entry while node answers from a relative one anchored into the
+    // colon-bearing checkout. The audit's shebang helpers would then search a split entry,
+    // so this branch refuses too — the guarantee is per directory, not per construction.
+    const colonRepo = path.join(dir, "co:.")
+    await fs.mkdir(colonRepo)
+    await pExecFile("git", ["init", "-q"], { cwd: colonRepo })
+    await fs.writeFile(
+      path.join(colonRepo, "package.json"),
+      JSON.stringify({ name: "demo", private: true }) + "\n",
+    )
+    await fs.writeFile(path.join(colonRepo, "AGENTS.md"), "# AGENTS.md\n")
+    await pExecFile("git", ["add", "."], { cwd: colonRepo })
+    await pExecFile("git", ["commit", "-q", "-m", "chore: base"], { cwd: colonRepo, env: GIT_ENV })
+    await fs.mkdir(path.join(colonRepo, "scripts"), { recursive: true })
+    await fs.writeFile(path.join(colonRepo, "scripts", "run"), "#!/bin/sh\necho ok\n")
+    await pExecFile("git", ["add", "."], { cwd: colonRepo })
+    await pExecFile("git", ["commit", "-q", "-m", "chore: script"], {
+      cwd: colonRepo,
+      env: GIT_ENV,
+    })
+    await pExecFile("node", [CLI, "gates", "-y"], { cwd: colonRepo })
+    await fs.mkdir(path.join(colonRepo, "trusted-bin"))
+    await fs.writeFile(
+      path.join(colonRepo, "trusted-bin", "node"),
+      "#!/bin/sh\nprintf 'node-ran\\n' >> \"$ETYMD_RECORD\"\nexit 0\n",
+    )
+    await fs.chmod(path.join(colonRepo, "trusted-bin", "node"), 0o755)
+    // The auditor itself stays clean and absolute — its stub lives OUTSIDE the colon checkout,
+    // at the fixture root — so only node resolves through the colon-bearing directory.
+    await stub("etymd", "#!/bin/sh\nexit 0\n")
+    const log = path.join(dir, "audit-colon-node.log")
+    const head = (await pExecFile("git", ["rev-parse", "HEAD"], { cwd: colonRepo })).stdout.trim()
+    const base = (await pExecFile("git", ["rev-parse", "HEAD~1"], { cwd: colonRepo })).stdout.trim()
+    const refsFile = path.join(dir, ".pushed-refs-colon-node")
+    await fs.writeFile(refsFile, update("main", head, base) + "\n", "utf8")
+
+    const err = await pExecFile("sh", ["-c", '".githooks/pre-push" < "$1"', "sh", refsFile], {
+      cwd: colonRepo,
+      env: {
+        ...process.env,
+        PATH: `trusted-bin${path.delimiter}${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+        ETYMD_RECORD: log,
+      },
+    }).then(
+      () => undefined,
+      (e) => e,
+    )
+    expect(err?.code).toBe(1)
+    expect(err?.stderr).toContain("node's directory")
+    expect(err?.stderr).toContain("contains ':'")
+    expect(err?.stdout).not.toContain("the pushed tip")
+    await expect(fs.readFile(log, "utf8")).rejects.toThrow()
+  })
+
   it("PINNED: a gap ON THE PUSHED BRANCH refuses the push even from a clean checkout", async () => {
     await baseRepo()
     await write("scripts/run", "#!/bin/sh\necho ok\n")
@@ -1830,6 +3087,582 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     const lines = (await fs.readFile(path.join(dir, "audit-paths.log"), "utf8")).trim().split("\n")
     expect(lines.filter((l) => l.startsWith("audit "))).toEqual([])
   })
+
+  it("PINNED: an exported GIT_DIR cannot blind the audit — the materialisation runs scrubbed", async () => {
+    // git exports GIT_DIR to every hook, and a child git that inherits it ignores its cwd.
+    // Unscrubbed, read-tree wrote the pushing checkout's index while the audit tree's stayed
+    // empty — the audit's git-scoped enumeration then listed nothing and passed over a tree
+    // it never saw (the exact blindness the block comment promises run_gate prevents). The
+    // materialisation, the inner blob writes and the removals now all run through the scrub.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await write("data.txt", "payload\n")
+    await commitAll("chore: script and data")
+    await gates()
+    const log = path.join(dir, "audit-count.log")
+    await stub(
+      "etymd",
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then printf "version: 0.0.0-stub\\n"; exit 0; fi',
+        'printf \'audit %s\\n\' "$(git ls-files | wc -l | tr -d "[:space:]")" >> "$ETYMD_RECORD"',
+        "exit 0",
+      ].join("\n") + "\n",
+    )
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+      ETYMD_RECORD: log,
+      // The live shape: an absolute GIT_DIR pointing at this very repo — what a linked
+      // worktree's push or a caller's export lands on.
+      GIT_DIR: path.join(dir, ".git"),
+    }
+
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    expect(stdout).toContain("the pushed tip")
+    const logText = await fs.readFile(log, "utf8")
+    const auditCount = logText
+      .split("\n")
+      .find((l) => /^audit \d+$/.test(l.trim()))
+      ?.trim()
+    // The audit tree's index was filled: ls-files inside the materialised worktree sees the
+    // tracked files, so the audit read the tree it was handed.
+    expect(auditCount).toBeDefined()
+    expect(Number(auditCount?.split(" ")[1])).toBeGreaterThan(0)
+  })
+
+  it("PINNED: a checkout with no .git pointer — GIT_DIR exported — materialises and audits green", async () => {
+    // The failure being fixed: run_gate
+    // scrubs the exported GIT_* names, and a checkout whose repository is known only
+    // through GIT_DIR (no .git pointer in its working directory) left every scrubbed git
+    // standing in no repository at all — worktree add failed, and the push was refused
+    // rather than auditing from an unnamed repository. The source git dir is resolved
+    // ONCE with the inherited environment intact, absolutised, and passed as --git-dir
+    // on every scrubbed call (worktree add, ls-tree, the per-entry cat-files, the
+    // removals): a flag survives the scrub; the environment does not.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await write("data.txt", "payload\n")
+    await commitAll("chore: script and data")
+    await gates()
+    const log = path.join(dir, "audit-count.log")
+    await stub(
+      "etymd",
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then printf "version: 0.0.0-stub\\n"; exit 0; fi',
+        'printf \'audit %s\\n\' "$(git ls-files | wc -l | tr -d "[:space:]")" >> "$ETYMD_RECORD"',
+        "exit 0",
+      ].join("\n") + "\n",
+    )
+    const tip = await revParse("HEAD")
+    const base = await revParse("HEAD~1")
+    // The no-.git shape: the repository directory moved out of the working directory's
+    // reach, known only through the exported GIT_DIR — exactly what a checkout created
+    // around an external git dir looks like to every scrubbed call.
+    await fs.rename(path.join(dir, ".git"), path.join(dir, "gitstore"))
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+      ETYMD_RECORD: log,
+      GIT_DIR: path.join(dir, "gitstore"),
+    }
+
+    const { stdout } = await runPrePush(env, update("main", tip, base))
+    expect(stdout).toContain("the pushed tip")
+    const logText = await fs.readFile(log, "utf8")
+    const auditCount = logText
+      .split("\n")
+      .find((l) => /^audit \d+$/.test(l.trim()))
+      ?.trim()
+    // The audit tree's index was filled and the audit read the tree it was handed — the
+    // materialisation found the repository the scrub had erased.
+    expect(auditCount).toBeDefined()
+    expect(Number(auditCount?.split(" ")[1])).toBeGreaterThan(0)
+  })
+
+  it("PINNED: a ref that resolves to no commit is skipped with disclosure, never refused — and only on a positive typing", async () => {
+    // The failure being fixed: worktree add cannot stand up a blob or a tree, so a push
+    // carrying a tag that points at one failed the materialisation and REFUSED a valid
+    // push — the audit half rejected what the shell half already tolerated (rev-list on a
+    // blob is silently empty). A ref with no commit has no tree of scripts to audit: it is
+    // skipped with a disclosure line, not failed and not silent. But the skip is taken
+    // only on a POSITIVE typing: the tip
+    // is typed outright (a bare blob says so), and a tag is peeled and its final object
+    // typed again (a tagged blob resolves through the peel) — never on the failure of a
+    // single reachability probe, which reads the same for a readable blob and for bytes
+    // this clone cannot read.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    const env = await stubEnv()
+    const blob = spawnSync("git", ["hash-object", "-w", "--stdin"], {
+      cwd: dir,
+      input: "not a commit\n",
+      encoding: "utf8",
+    }).stdout?.trim()
+    await pExecFile("git", ["update-ref", "refs/tags/notcommit", blob], { cwd: dir })
+
+    const { stdout } = await runPrePush(
+      env,
+      `refs/tags/notcommit ${blob} refs/tags/notcommit ${ZERO}`,
+    )
+    expect(stdout).toContain("is a blob")
+    expect(stdout).toContain("not audited, not failed")
+
+    // The tag shape: an annotated tag whose final object is the same blob. The peel must
+    // land on the blob and take the same skip, naming what it resolved to.
+    const tag = spawnSync("git", ["mktag"], {
+      cwd: dir,
+      input: `object ${blob}\ntype blob\ntag vblob\ntagger t <t@example.invalid> 1700000000 +0000\n\na tagged blob\n`,
+      encoding: "utf8",
+    }).stdout?.trim()
+    await pExecFile("git", ["update-ref", "refs/tags/vblob", tag], { cwd: dir })
+    const { stdout: viaTag } = await runPrePush(
+      env,
+      `refs/tags/vblob ${tag} refs/tags/vblob ${ZERO}`,
+    )
+    expect(viaTag).toContain("resolves to a blob")
+    expect(viaTag).toContain("not audited, not failed")
+  })
+
+  it.skipIf(hasShellcheck)(
+    "PINNED: an unreadable pushed object refuses the push — the blob skip is for positively-typed blobs only",
+    async () => {
+      // The failure being fixed: the old single probe (cat-file -e "${tip}^{commit}")
+      // fails IDENTICALLY for a readable blob and for an object this clone cannot read,
+      // so unreadable pushed bytes took the "tagged blob" skip and the push certified
+      // without reading them. Now an untypable tip refuses ("cannot read pushed object")
+      // and a tag whose target cannot be read refuses ("cannot read what ... points at").
+      // Masking note: with shellcheck installed the shell half refuses these pushes even
+      // earlier (its enumeration cannot rev-list a missing object), so this end-to-end leg
+      // runs only where shellcheck is absent — there the audit's own typing is the only
+      // reader. The emitted-hook arms are pinned textually by the test below regardless.
+      await baseRepo()
+      await write("scripts/run", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: script")
+      await gates()
+      const env = await stubEnv()
+      const missing = "e".repeat(40)
+
+      await expect(runPrePush(env, update("main", missing, ZERO))).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringContaining("cannot read pushed object"),
+      })
+
+      const dangling = spawnSync(
+        "git",
+        ["hash-object", "-t", "tag", "-w", "--stdin", "--literally"],
+        {
+          cwd: dir,
+          input: `object ${missing}\ntype commit\ntag broken\ntagger t <t@example.invalid> 1700000000 +0000\n\npoints nowhere\n`,
+          encoding: "utf8",
+        },
+      ).stdout?.trim()
+      await pExecFile("git", ["update-ref", "refs/tags/broken", dangling], { cwd: dir })
+      await expect(
+        runPrePush(env, `refs/tags/broken ${dangling} refs/tags/broken ${ZERO}`),
+      ).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringContaining("cannot read what"),
+      })
+    },
+  )
+
+  it("PINNED: the emitted pre-push types every tip before any blob skip — the refusal arms exist, the single-probe skip does not", async () => {
+    // The textual pin that holds wherever shellcheck is installed: the audit block types
+    // the tip outright (cat-file -t), peels tags and types the result, refuses the
+    // untypable and the unreadable target, and keeps a skip ONLY for positively-typed
+    // blobs and trees. The old shape — one cat-file -e "${tip}^{commit}" whose failure
+    // WAS the skip — must not return.
+    await baseRepo()
+    await gates()
+    const hook = await prePush()
+    expect(hook).toContain('tip_type=$(git cat-file -t "$tip" 2>/dev/null) || tip_type=""')
+    expect(hook).toContain("cannot read pushed object")
+    expect(hook).toContain("cannot read what")
+    expect(hook).toContain('peeled=$(git rev-parse --verify "${tip}^{}" 2>/dev/null)')
+    expect(hook).not.toContain('cat-file -e "${tip}^{commit}"')
+  })
+
+  it("PINNED: distinct-case tree entries cannot write one destination or ride a symlink out of the audit tree", async (ctx) => {
+    // The lexical staying-inside guard reads names; a case-insensitive filesystem (the
+    // default APFS) resolves them: Foo and foo are one destination, and a symlink staged
+    // for Foo carries foo/anything's mkdir and blob write through itself, outside the tree
+    // this gate built. Both are refused like an escaping name — bytes this gate cannot
+    // safely place, it will not certify. The tree is forged with update-index (git's own
+    // writers refuse nothing here, but a hand-built index can carry both names), and the
+    // whole test sleeps on a case-insensitive desk: on a case-sensitive one the names are
+    // simply two files, nothing to refuse.
+    const probe = await fs.mkdtemp(path.join(os.tmpdir(), "etymd-case-probe-"))
+    try {
+      await fs.writeFile(path.join(probe, "Probe"), "x")
+      await fs.access(path.join(probe, "probe"))
+    } catch {
+      ctx.skip()
+      return
+    } finally {
+      await fs.rm(probe, { recursive: true, force: true })
+    }
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    const env = await pushEnv()
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "fixture",
+      GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+      GIT_COMMITTER_NAME: "fixture",
+      GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+    }
+    const blob = (content: string) =>
+      spawnSync("git", ["hash-object", "-w", "--stdin"], {
+        cwd: dir,
+        input: content,
+        encoding: "utf8",
+      }).stdout?.trim() ?? ""
+    // Each forge starts from the SAME clean script tree: the shapes share names (foo as a
+    // directory in one, as a file in another), and git refuses an index holding a path as
+    // both — a leftover from an earlier forge would fail the next one's update-index.
+    const forgeBase = await revParse("HEAD")
+    const forge = async (entries: string[]) => {
+      await pExecFile("git", ["read-tree", forgeBase], { cwd: dir, env: gitEnv })
+      for (const entry of entries)
+        await pExecFile("git", ["update-index", "--add", "--cacheinfo", entry], {
+          cwd: dir,
+          env: gitEnv,
+        })
+      await pExecFile("git", ["commit", "-m", "chore: forged tree"], { cwd: dir, env: gitEnv })
+      return {
+        head: await revParse("HEAD"),
+        base: await revParse("HEAD~1"),
+      }
+    }
+    // A symlink entry named Foo, then a file under foo/ — distinct git paths, one
+    // destination: the parents walk must see the symlink before mkdir follows it.
+    const link = await blob("../outside")
+    const payload = await blob("escaped\n")
+    let pushed = await forge([`120000,${link},Foo`, `100644,${payload},foo/escape.txt`])
+    await expect(runPrePush(env, update("main", pushed.head, pushed.base))).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("crosses a symlinked directory"),
+    })
+    // Two blobs whose names case-collapse onto one destination: the second write must be
+    // refused, not silently written over the first.
+    const a = await blob("first\n")
+    const b = await blob("second\n")
+    pushed = await forge([`100644,${a},Dup`, `100644,${b},dup`])
+    await expect(runPrePush(env, update("main", pushed.head, pushed.base))).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("collides with an already-materialised destination"),
+    })
+    // The link-plus-file collapse: a symlink named Foo whose target is a real file OUTSIDE
+    // the tree, and a regular blob at foo. The link materialises first (uppercase sorts
+    // first), so foo's redirection would open THROUGH it and truncate the target. The
+    // destination check reads the filesystem, and a case-insensitive one answers for the
+    // variant name: -e follows the link when the target exists, -L catches it dangling —
+    // the second record must be refused, and the target must keep both its bytes and its
+    // mtime.
+    const sentinel = path.join(dir, "sentinel-file")
+    await fs.writeFile(sentinel, "untouched\n")
+    const before = await fs.stat(sentinel)
+    const linkToSentinel = await blob(sentinel)
+    const body = await blob("innocent\n")
+    pushed = await forge([`120000,${linkToSentinel},Foo`, `100644,${body},foo`])
+    const refusal = await runPrePush(env, update("main", pushed.head, pushed.base)).then(
+      () => {
+        throw new Error("expected the case-colliding materialisation to refuse the push")
+      },
+      (error) => error,
+    )
+    expect(refusal.code).toBe(1)
+    expect(refusal.stderr).toContain("collides with an already-materialised destination")
+    const after = await fs.stat(sentinel)
+    expect(await fs.readFile(sentinel, "utf8")).toBe("untouched\n")
+    expect(after.mtimeMs).toBe(before.mtimeMs)
+  })
+
+  it("PINNED: a failed materialisation prints git's own reason, not a bare refusal", async () => {
+    // `worktree add … 2>/dev/null` threw the reason away — a stale lock or a disk condition
+    // left the operator with "could not materialise" and nothing to act on. The stub fails
+    // ONLY the add; every other git call reaches the real binary.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    await stub(
+      "git",
+      [
+        "#!/bin/sh",
+        'case "$*" in',
+        '  (*" worktree add "*) echo "stub: forced worktree add failure" >&2; exit 1 ;;',
+        "esac",
+        `exec "${realGit}" "$@"`,
+        "",
+      ].join("\n"),
+    )
+    const env = await stubEnv()
+
+    const failure = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    ).then(
+      () => {
+        throw new Error("expected the failed materialisation to refuse the push")
+      },
+      (error) => error,
+    )
+    expect(failure.code).toBe(1)
+    expect(failure.stderr).toContain("could not materialise")
+    expect(failure.stderr).toContain("git's reason follows")
+    expect(failure.stderr).toContain("stub: forced worktree add failure")
+  })
+
+  it("PINNED: a failed cleanup after a passed audit names the tree, git's reason, and the remedy", async () => {
+    // The old success-path remove was `worktree remove --force "$wt" >/dev/null 2>&1 ||
+    // exit 1` — checks all green, then a bare nonzero exit with no diagnosis at all. The
+    // shellcheck cleanup branch got a naming message in the same era; this path now matches
+    // it: the tree, the audited tip, and git's stderr under the refusal. The remedy is
+    // named too, never run: the exit trap takes the scratch directory, but a failed remove
+    // leaves the worktree's registration under .git/worktrees, which nothing else mentions
+    // — git worktree list and git worktree prune are the user's to run, said out loud.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    await stub(
+      "git",
+      [
+        "#!/bin/sh",
+        'case "$*" in',
+        '  (*" worktree remove "*) echo "stub: forced worktree remove failure" >&2; exit 1 ;;',
+        "esac",
+        `exec "${realGit}" "$@"`,
+        "",
+      ].join("\n"),
+    )
+    const env = await stubEnv()
+
+    const failure = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    ).then(
+      () => {
+        throw new Error("expected the failed cleanup to refuse the push")
+      },
+      (error) => error,
+    )
+    expect(failure.code).toBe(1)
+    // The audit itself passed — the refusal is a cleanup failure, and says so.
+    expect(failure.stdout).toContain("the pushed tip")
+    expect(failure.stderr).toContain("could not remove the audited worktree")
+    expect(failure.stderr).toContain("cleanup failed after the audit passed")
+    expect(failure.stderr).toContain("stub: forced worktree remove failure")
+    expect(failure.stderr).toContain("git worktree list shows the leftover")
+    expect(failure.stderr).toContain("git worktree prune clears its metadata")
+  })
+
+  it("PINNED: the node_modules link comment names both sides of its trade", async () => {
+    // The block comment used to argue only the link's benefit (without it, every
+    // unresolvable command claim degrades to "unverifiable, skipped") and stay silent on
+    // the cost: claims resolve against TODAY'S install, so a tip whose dependencies differ
+    // can verify against binaries its commit never had. Both sides are now named, with the
+    // reason the cost is accepted — it is rare and self-corrects at the next install,
+    // while skipping the link would shrink the audit's command coverage on every push.
+    await baseRepo()
+    await gates()
+    const hook = await prePush()
+    expect(hook).toContain("TODAY'S install")
+    expect(hook).toContain("self-corrects at the next install")
+    expect(hook).toContain("coverage on every push")
+  })
+
+  it("PINNED: a committed node_modules path stays the commit's — no nested graft of the checkout's live tree", async () => {
+    // `ln -s target dir` with an EXISTING directory places the link INSIDE it: a tip that
+    // tracked node_modules/committed.json grew a stray $wt/node_modules/node_modules symlink
+    // to the checkout's live tree, and the audit read today's installed bytes under the
+    // pushed tree's name — neither the commit's nor the intended link's. The link is now
+    // skipped when the tip tracks anything under node_modules/ (skip-with-disclosure, the
+    // failure mode the block comment already names).
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await write("node_modules/committed.json", '{"from":"commit"}\n')
+    await commitAll("chore: script and a committed node_modules file")
+    await gates()
+    const log = path.join(dir, "audit-nm.log")
+    await stub(
+      "etymd",
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then printf "version: 0.0.0-stub\\n"; exit 0; fi',
+        '[ -e node_modules/committed.json ] && printf "committed-present\\n" >> "$ETYMD_RECORD"',
+        '[ -e node_modules/node_modules ] && printf "nested-link-present\\n" >> "$ETYMD_RECORD"',
+        '[ -L node_modules ] && printf "node_modules-is-link\\n" >> "$ETYMD_RECORD"',
+        "exit 0",
+      ].join("\n") + "\n",
+    )
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+      ETYMD_RECORD: log,
+    }
+    // The checkout HAS a live node_modules (the link would graft without the guard).
+    await fs.mkdir(path.join(dir, "node_modules", ".bin"), { recursive: true })
+
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    expect(stdout).toContain("the pushed tip")
+    const logText = await fs.readFile(log, "utf8")
+    expect(logText).toContain("committed-present")
+    expect(logText).not.toContain("nested-link-present")
+    expect(logText).not.toContain("node_modules-is-link")
+  })
+
+  it("PINNED: a committed node_modules symlink stays the commit's — the link is not written through it", async () => {
+    // `ln -s target dst` with dst a symlink to an existing directory writes INSIDE the
+    // target: a tip that tracked node_modules as a symlink had the checkout's live tree
+    // grafted through it, OUTSIDE the audit tree, into whatever the link named. The link
+    // is made only where the destination entry is absent — -e reads through a link whose
+    // target exists, -L catches the dangling one — so a committed link keeps the commit's
+    // bytes and the target gains nothing.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    // The committed symlink names a sibling of the checkout; it dangles until the target
+    // exists, which is what git stores either way.
+    await fs.symlink(path.join(dir, "nm-target"), path.join(dir, "node_modules"))
+    await commitAll("chore: script and a committed node_modules symlink")
+    await gates()
+    const log = path.join(dir, "audit-nm-link.log")
+    await stub(
+      "etymd",
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then printf "version: 0.0.0-stub\\n"; exit 0; fi',
+        '[ "$1" = "audit" ] || exit 0',
+        '[ -L node_modules ] && printf "node_modules-is-link\\n" >> "$ETYMD_RECORD"',
+        '[ -e node_modules/node_modules ] && printf "written-through\\n" >> "$ETYMD_RECORD"',
+        "exit 0",
+      ].join("\n") + "\n",
+    )
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+      ETYMD_RECORD: log,
+    }
+    // The target now exists, so the audit tree's symlink resolves and the checkout's own
+    // node_modules (the same link) reads as a directory — exactly the shape ln wrote through.
+    await fs.mkdir(path.join(dir, "nm-target"), { recursive: true })
+
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    expect(stdout).toContain("the pushed tip")
+    const logText = await fs.readFile(log, "utf8")
+    expect(logText).toContain("node_modules-is-link")
+    expect(logText).not.toContain("written-through")
+    // And the write-through stayed outside the audit tree too: the link's target is clean.
+    expect(existsSync(path.join(dir, "nm-target", "node_modules"))).toBe(false)
+  })
+
+  it("PINNED: an exported GIT_WORK_TREE cannot redirect the node_modules link — show-toplevel runs scrubbed", async () => {
+    // git exports its names to every hook, and rev-parse --show-toplevel answers
+    // GIT_WORK_TREE over the cwd: unscrubbed, the checkout root resolved to the exporting
+    // repo's work tree, the node_modules link was looked for in the wrong place, missed,
+    // and silently skipped — the audit read a tree with no installed binaries and degraded
+    // command claims to unverifiable. The lookup runs through the same scrub as the
+    // materialisation.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    const log = path.join(dir, "audit-nm-scrub.log")
+    await stub(
+      "etymd",
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then printf "version: 0.0.0-stub\\n"; exit 0; fi',
+        // Only the audit call counts: the content screen also runs etymd, from the
+        // checkout root, where node_modules exists regardless of the audit tree's link.
+        '[ "$1" = "audit" ] || exit 0',
+        '[ -e node_modules/.bin ] && printf "audit-linked\\n" >> "$ETYMD_RECORD"',
+        "exit 0",
+      ].join("\n") + "\n",
+    )
+    const decoy = await fs.mkdtemp(path.join(os.tmpdir(), "etymd-decoy-"))
+    try {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+        ETYMD_RECORD: log,
+        // The live shape: git's exported names riding along on the push, with a work tree
+        // that is not the checkout the link must come from.
+        GIT_DIR: path.join(dir, ".git"),
+        GIT_WORK_TREE: decoy,
+      }
+      await fs.mkdir(path.join(dir, "node_modules", ".bin"), { recursive: true })
+
+      const { stdout } = await runPrePush(
+        env,
+        update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+      )
+      expect(stdout).toContain("the pushed tip")
+      expect(await fs.readFile(log, "utf8")).toContain("audit-linked")
+    } finally {
+      await fs.rm(decoy, { recursive: true, force: true })
+    }
+  })
+
+  it("PINNED: a tree entry whose name escapes the tree refuses the push — no write outside the audit tree", async () => {
+    // git's own writers refuse a tree entry named ../evil.txt, so the object has to be
+    // forged straight into the object store — but once it exists, ls-tree emits it verbatim
+    // and the materialiser would write OUTSIDE the worktree it just built (a deeper ../
+    // chain climbs further). A path the gate cannot safely place is the same class of doubt
+    // as a blob it cannot read: refuse. The fixture carries no shell script, so the audit
+    // materialiser is the consumer that meets the forged entry.
+    await write("package.json", JSON.stringify({ name: "evil", private: true }) + "\n")
+    await write("AGENTS.md", "# AGENTS.md\n")
+    await commitAll("chore: base")
+    await gates()
+    const env = await stubEnv()
+    const blobSha = await forgeObject("blob", Buffer.from("pwned-content\n"))
+    const entry = (mode: string, name: string, sha: string) =>
+      Buffer.concat([Buffer.from(`${mode} ${name}\0`), Buffer.from(sha, "hex")])
+    const treeSha = await forgeObject(
+      "tree",
+      Buffer.concat([
+        entry("100644", "AGENTS.md", await revParse("HEAD:AGENTS.md")),
+        entry("100644", "package.json", await revParse("HEAD:package.json")),
+        entry("100644", "../escaped.txt", blobSha),
+      ]),
+    )
+    const commitSha = await forgeObject(
+      "commit",
+      Buffer.from(
+        `tree ${treeSha}\nauthor t <t@example.invalid> 1700000000 +0000\ncommitter t <t@example.invalid> 1700000000 +0000\n\nchore: forged\n`,
+      ),
+    )
+    await pExecFile("git", ["update-ref", "refs/heads/evil", commitSha], { cwd: dir })
+
+    const failure = await runPrePush(
+      env,
+      `refs/heads/evil ${commitSha} refs/heads/evil ${ZERO}`,
+    ).then(
+      () => {
+        throw new Error("expected the escaping tree entry to refuse the push")
+      },
+      (error) => error,
+    )
+    expect(failure.code).toBe(1)
+    expect(failure.stderr).toContain("could not materialise")
+  })
 })
 
 describe.skipIf(!existsSync(CLI))("etymd gates — the hooks README", () => {
@@ -1844,6 +3677,53 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the hooks README", () => {
     expect(readme).toContain("machine-local")
     // Pack-owned and stamped, so regeneration can tell its own file from a stranger's.
     expect(readme).toContain("etymd:generated")
+  })
+
+  it("says the README is generated too, and how the screens degrade with no checker", async () => {
+    // "Everything except this file" sat above the file's own stamp: a reader taking it as leave
+    // to edit got prompted or clobbered by the next run, and a kept edit froze the file. And
+    // the silent no-op of a machine with no checker was stated only inside the hooks, never
+    // in the file a debugging reader opens first.
+    await write("package.json", JSON.stringify({ name: "demo", private: true }) + "\n")
+    await write("AGENTS.md", "# AGENTS.md\n")
+    await pExecFile("git", ["add", "."], { cwd: dir })
+
+    await gates()
+    const readme = (await fs.readFile(path.join(dir, ".githooks/README.md"), "utf8")).replace(
+      /\s+/g,
+      " ",
+    )
+    expect(readme).not.toContain("except this file")
+    expect(readme).toContain("this README included")
+    expect(readme).toContain("silent no-ops by design")
+    expect(readme).toContain("set but does not point at an executable checker is loud")
+    // Each check names its own dependency: the old "only the `screen` calls need etymd"
+    // mis-attributed the truth audit's — a reader without etymd on PATH believed pushes
+    // were truth-audited while the audit step skipped with a line.
+    expect(readme).not.toContain("only the `screen` calls need etymd")
+    expect(readme).toContain("the truth audit needs etymd")
+    expect(readme).toContain("shellcheck` on")
+  })
+
+  // PINNED: a consumer repo running `prettier --check .` over a fresh install fails without
+  // the blank line below — the formatter separates a trailing block-level HTML comment from
+  // the paragraph above it. Any byte the formatter would move is a byte the stamp's digest
+  // then disagrees with, which reclassifies the file as hand-edited and freezes it out of
+  // regeneration; emitting the formatter-stable shape is the only fix that keeps both true.
+  it("writes the README in the shape a markdown formatter leaves alone", async () => {
+    await write("package.json", JSON.stringify({ name: "demo", private: true }) + "\n")
+    await write("AGENTS.md", "# AGENTS.md\n")
+    await pExecFile("git", ["add", "."], { cwd: dir })
+
+    await gates()
+    const readme = await fs.readFile(path.join(dir, ".githooks/README.md"), "utf8")
+    expect(readme.endsWith("\n")).toBe(true)
+    const lines = readme.split("\n")
+    const stampIndex = lines.findIndex((l) => /^<!-- etymd:generated /.test(l))
+    expect(stampIndex).toBe(lines.length - 2)
+    expect(lines[stampIndex - 1]).toBe("")
+    const { format } = await import("prettier")
+    expect(await format(readme, { parser: "markdown" })).toBe(readme)
   })
 
   it("keeps a hand-written README — unstamped files are never clobbered", async () => {

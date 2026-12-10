@@ -9,7 +9,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { readConfig } from "../src/core/config.js"
 import { scanProject } from "../src/core/scan.js"
 import type { LensContext } from "../src/engine/finding.js"
-import { stateFreshnessLens } from "../src/lenses/state-freshness.js"
+import { normaliseDecisionOrder, stateFreshnessLens } from "../src/lenses/state-freshness.js"
+import { run as runAuditCommand } from "../src/commands/audit.js"
 
 const pExecFile = promisify(execFile)
 
@@ -193,8 +194,10 @@ describe("state-freshness — decisions format (marker-gated, forward-only)", ()
     const skipped = await stateFreshnessLens.run(await ctx())
     expect(skipped.findings).toEqual([])
     expect(skipped.disclosures.some((d) => d.includes("format checks skipped"))).toBe(true)
-    // Skipped is unexamined, not clean — the ledger must hold its findings open.
-    expect(skipped.outOfScope).toContain("DECISIONS.md")
+    // Not out of scope: the id-sequence checks DID examine this file — only the format
+    // checks skipped — so its findings may resolve in the ledger (a --fix that reorders it
+    // reports them resolved, not held as unexamined).
+    expect(skipped.outOfScope ?? []).not.toContain("DECISIONS.md")
   })
 
   it("flags a duplicate D-NNN id with a rename action", async () => {
@@ -239,7 +242,8 @@ describe("state-freshness — decisions format (marker-gated, forward-only)", ()
     ])
     // Scope-missing did NOT fire (format checks stay marker-gated), and the skip is disclosed.
     expect(report.disclosures.some((d) => d.includes("id-sequence checks still ran"))).toBe(true)
-    expect(report.outOfScope).toContain("DECISIONS.md")
+    // The file was examined (id checks ran) — not filed as out of scope.
+    expect(report.outOfScope ?? []).not.toContain("DECISIONS.md")
   })
 
   it("PINNED: a marker with no fields= behaves exactly as before — the attribute is an extension", async () => {
@@ -374,7 +378,10 @@ describe("state-freshness — decisions format (marker-gated, forward-only)", ()
     )
     const report = await stateFreshnessLens.run(await ctx())
     expect(report.findings).toEqual([])
-    expect(report.outOfScope).toContain("DECISIONS.md")
+    // No marker: format checks skipped by disclosure — but the file stays in scope, its
+    // id-sequence findings examinable and resolvable.
+    expect(report.disclosures.some((d) => d.includes("format checks skipped"))).toBe(true)
+    expect(report.outOfScope ?? []).not.toContain("DECISIONS.md")
   })
 
   it("discloses an unusable declared field instead of silently dropping it", async () => {
@@ -469,5 +476,169 @@ describe("state-freshness — ADR conventions are recognized as decisions artifa
     const adr = facts.artifacts.find((a) => a.id === "adr-files")
     expect(adr?.exists).toBe(true)
     expect(adr?.kind).toBe("decisions")
+  })
+})
+
+describe("state-freshness — id order and audit --fix", () => {
+  const block = (n: number, title: string) =>
+    `## D-${String(n).padStart(3, "0")} ${title}\n\nbody of ${n} — keeps its words\n\nScope: repo.\n`
+
+  it("flags ids out of append order", async () => {
+    await write(
+      "DECISIONS.md",
+      `# Decisions\n\n${block(499, "one")}${block(501, "three")}${block(500, "two")}`,
+    )
+    const report = await stateFreshnessLens.run(await ctx())
+    expect(report.findings.map((f) => f.id)).toEqual([
+      "state-freshness/id-order:DECISIONS.md:D-500",
+    ])
+  })
+
+  it("moves whole blocks into id order byte-exactly and reports the moves", async () => {
+    const text = `# Decisions\n\n${block(499, "one")}${block(501, "three")}${block(500, "two")}${block(502, "four")}`
+    const res = normaliseDecisionOrder(text)
+    expect(res.kind).toBe("fixed")
+    if (res.kind !== "fixed") return
+    expect(res.text).toBe(
+      `# Decisions\n\n${block(499, "one")}${block(500, "two")}${block(501, "three")}${block(502, "four")}`,
+    )
+    // Position-based report, listed in file order: 499, 501, 500, 502 — the middle pair swaps.
+    expect(res.moves).toEqual([
+      { id: "D-501", from: 2, to: 3 },
+      { id: "D-500", from: 3, to: 2 },
+    ])
+    // And re-running the normaliser on its own output is a clean no-op.
+    expect(normaliseDecisionOrder(res.text)).toEqual({ kind: "clean" })
+  })
+
+  it("keeps duplicate ids adjacent in file order — ordering never renames", async () => {
+    const text = `# Decisions\n\n${block(5, "first five")}${block(4, "four")}${block(5, "second five")}`
+    const res = normaliseDecisionOrder(text)
+    expect(res.kind).toBe("fixed")
+    if (res.kind !== "fixed") return
+    expect(res.text).toBe(
+      `# Decisions\n\n${block(4, "four")}${block(5, "first five")}${block(5, "second five")}`,
+    )
+  })
+
+  it("refuses a file whose D-entries have a non-decision ## section between them", async () => {
+    const text = `# Decisions\n\n${block(4, "four")}\n## Appendix\n\nnotes\n\n${block(5, "five")}`
+    expect(normaliseDecisionOrder(text)).toEqual({
+      kind: "refused",
+      reason: expect.stringContaining("## Appendix"),
+    })
+  })
+
+  it("leaves trailing non-decision sections last and still orders the entries", async () => {
+    const tail = "## Appendix\n\nnotes after the last entry\n"
+    const text = `# Decisions\n\n${block(3, "three")}${block(2, "two")}${tail}`
+    const res = normaliseDecisionOrder(text)
+    expect(res.kind).toBe("fixed")
+    if (res.kind !== "fixed") return
+    expect(res.text).toBe(`# Decisions\n\n${block(2, "two")}${block(3, "three")}${tail}`)
+  })
+
+  it("PINNED: audit --fix rewrites the file and the re-audit shows no id-order finding; a plain audit does not touch it", async () => {
+    await gitAt(null, ["init", "-q"])
+    const text = `# Decisions\n\n${block(499, "one")}${block(501, "three")}${block(500, "two")}${block(502, "four")}`
+    await write("DECISIONS.md", text)
+    await commitAll("decisions", "2026-11-01T10:00:00Z")
+
+    // A plain audit reports the disorder and writes nothing.
+    await runAuditCommand({ cwd: dir })
+    expect(await fs.readFile(path.join(dir, "DECISIONS.md"), "utf8")).toBe(text)
+
+    await runAuditCommand({ cwd: dir, fix: true })
+    expect(await fs.readFile(path.join(dir, "DECISIONS.md"), "utf8")).toBe(
+      `# Decisions\n\n${block(499, "one")}${block(500, "two")}${block(501, "three")}${block(502, "four")}`,
+    )
+    const report = await stateFreshnessLens.run(await ctx())
+    expect(report.findings.filter((f) => f.id.includes("/id-order:"))).toEqual([])
+  })
+
+  it("PINNED: audit --fix refuses a read-only root instead of silently skipping the fixes", async () => {
+    // The two flags contradict: --fix writes into the audited tree, --read-only-root promises
+    // nothing is written into it. A silent skip would report a fix that never landed.
+    await gitAt(null, ["init", "-q"])
+    await write("DECISIONS.md", `# Decisions\n\n${block(501, "x")}${block(500, "y")}`)
+    await expect(runAuditCommand({ cwd: dir, fix: true, readOnlyRoot: true })).rejects.toThrow(
+      /--fix writes into the audited tree/,
+    )
+    expect(await fs.readFile(path.join(dir, "DECISIONS.md"), "utf8")).toBe(
+      `# Decisions\n\n${block(501, "x")}${block(500, "y")}`,
+    )
+  })
+
+  it("PINNED: a ## D-… heading inside a fenced example is not a decision — detection and repair share the fence rule", async () => {
+    // The failure being fixed: headings were matched on raw `^## ` lines, so a fenced
+    // sample decision counted as an entry and the repair cut the file on the fence's
+    // example heading — splitting the fence and promoting the example to a real decision.
+    const example = "```\n## D-099 sample\n\nan example entry, not a real one\n\n```\n"
+    const text = `# Decisions\n\n${block(501, "one")}${block(500, "two")}${example}`
+    const report = await stateFreshnessLens.run(await ctx())
+    expect(report.findings.filter((f) => f.id.includes(":D-099"))).toEqual([])
+    const res = normaliseDecisionOrder(text)
+    expect(res.kind).toBe("fixed")
+    if (res.kind !== "fixed") return
+    // The example has no `## ` heading of its own, so it rides inside the block it sits in
+    // (D-500's) and travels with it — whole, fence unsplit; re-parsing the result agrees.
+    expect(res.text).toBe(`# Decisions\n\n${block(500, "two")}${example}${block(501, "one")}`)
+    expect(normaliseDecisionOrder(res.text)).toEqual({ kind: "clean" })
+  })
+
+  it("PINNED: a last block with no final newline does not merge into the next heading when it moves", async () => {
+    // The failure being fixed: the file's final block carried no trailing newline, so once
+    // it moved earlier the reassembly glued its last word directly onto the next `## `
+    // heading — one entry fewer on the next parse, and the disorder read as fixed.
+    const noNewline = block(500, "first").replace(/\n$/, "")
+    const swapped = `# Decisions\n\n${block(501, "last")}${noNewline}`
+    const fixed = normaliseDecisionOrder(swapped)
+    expect(fixed.kind).toBe("fixed")
+    if (fixed.kind !== "fixed") return
+    // D-500 moved first and is separated from D-501's heading; D-501, now final, keeps its
+    // bytes exactly as the input ended.
+    expect(fixed.text).toBe(`# Decisions\n\n${noNewline}\n${block(501, "last")}`)
+  })
+
+  it("PINNED: a format marker between D-entries refuses the reorder — position governs field requirements", async () => {
+    // The failure being fixed: the marker rode inside a movable block, so reordering moved
+    // it across entries it governed and silently exempted them from the file's declared
+    // required fields — a missing-field finding cleared without the field being added.
+    const text = `# Decisions\n\n${block(500, "first")}\n${MARKER}\n\n${block(499, "earlier")}`
+    expect(normaliseDecisionOrder(text)).toEqual({
+      kind: "refused",
+      reason: expect.stringContaining("marker sits between D-entries"),
+    })
+    // A marker in the prelude governs every entry regardless of order — safe to reorder.
+    const safe = `# Decisions\n\n${MARKER}\n\n${block(501, "one")}${block(500, "two")}`
+    expect(normaliseDecisionOrder(safe).kind).toBe("fixed")
+  })
+
+  it("PINNED: an unmarked decisions file is not out of scope — its id findings may resolve", async () => {
+    // The failure being fixed: the no-marker path filed the whole file as out of scope, so
+    // the ledger held its id-order findings as "unexamined" forever — after --fix reordered
+    // the file, the resolved set was empty while the fix demonstrably landed.
+    await write("DECISIONS.md", `# Decisions\n\n${block(501, "one")}${block(500, "two")}`)
+    const report = await stateFreshnessLens.run(await ctx())
+    expect(report.findings.map((f) => f.id)).toContain(
+      "state-freshness/id-order:DECISIONS.md:D-500",
+    )
+    expect(report.outOfScope ?? []).not.toContain("DECISIONS.md")
+  })
+
+  it("PINNED: audit --fix leaves a decisions symlink that resolves outside the audit root alone", async () => {
+    // The failure being fixed: the fixer's read and write both followed symlinks, so a
+    // checkout linking its decisions file at a shared record in another tree reordered
+    // THAT tree's history. The write is confined to the audit root now.
+    await gitAt(null, ["init", "-q"])
+    const shared = path.join(dir, "..", "shared-decisions.md")
+    await fs.writeFile(shared, `# Decisions\n\n${block(501, "one")}${block(500, "two")}`, "utf8")
+    await fs.symlink(shared, path.join(dir, "DECISIONS.md"))
+    await commitAll("decisions link", "2026-11-01T10:00:00Z")
+    await runAuditCommand({ cwd: dir, fix: true })
+    // The shared record keeps its bytes; nothing outside the audit root moved.
+    expect(await fs.readFile(shared, "utf8")).toBe(
+      `# Decisions\n\n${block(501, "one")}${block(500, "two")}`,
+    )
   })
 })

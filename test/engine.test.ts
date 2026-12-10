@@ -14,12 +14,14 @@ import {
 import { scanProject } from "../src/core/scan.js"
 import { git } from "../src/core/util.js"
 import { run as runInit } from "../src/commands/init.js"
+import { runAudit } from "../src/engine/run.js"
 import { rankFindings, type Finding } from "../src/engine/finding.js"
 import { instructionTruthLens } from "../src/lenses/instruction-truth/lens.js"
 import {
   reconcileLedger,
   resolveEntry,
   visibleFindings,
+  writeLedger,
   type Ledger,
 } from "../src/engine/ledger.js"
 
@@ -122,6 +124,29 @@ describe("reconcileLedger", () => {
     const { diff, ledger } = reconcileLedger(withAccepted, [], "2026-02-02")
     expect(diff.resolved.map((e) => e.id)).toEqual(["l/x"])
     expect(ledger.entries.find((e) => e.id === "l/x")?.status).toBe("done")
+  })
+
+  // The qualified-skip shape: a once-local ref becomes qualified, the finding stops firing,
+  // and the next run must close its entry — an open claim that no longer holds is a stale
+  // one. While the finding fires, the entry's checkedAgainst stays refreshed.
+  it("records checkedAgainst on the entry, refreshes it while the finding fires, closes it when the claim stops", () => {
+    const dead: Finding = {
+      ...f("comment-truth/dead-decision-ref:scripts/a.sh:D-014"),
+      checkedAgainst: ["docs/decisions.md"],
+    }
+    const first = reconcileLedger(empty, [dead], "2026-01-01")
+    expect(first.ledger.entries[0]?.checkedAgainst).toEqual(["docs/decisions.md"])
+
+    // Still firing on a re-run: the scope refreshes alongside the claim.
+    const moved = { ...dead, checkedAgainst: ["docs/decisions.md", "AGENTS.md"] }
+    const second = reconcileLedger(first.ledger, [moved], "2026-01-02")
+    expect(second.diff.stillOpen.map((x) => x.id)).toEqual([dead.id])
+    expect(second.ledger.entries[0]?.checkedAgainst).toEqual(["docs/decisions.md", "AGENTS.md"])
+
+    // The cite is qualified away: no finding, so the entry resolves — not `open` forever.
+    const third = reconcileLedger(second.ledger, [], "2026-01-03")
+    expect(third.diff.resolved.map((e) => e.id)).toEqual([dead.id])
+    expect(third.ledger.entries.find((e) => e.id === dead.id)?.status).toBe("done")
   })
 })
 
@@ -271,5 +296,101 @@ describe("the committed baseline carries no machine path", () => {
     const facts = await scanProject(dir)
     const report = await instructionTruthLens.run({ root: dir, facts, profile: "solo", baseline })
     expect(report.disclosures.some((d) => d.includes("absolute machine path"))).toBe(false)
+  })
+})
+
+describe("a read-only root is never written, even through a symlinked .etymd", () => {
+  let dir: string
+  let outside: string
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), "etymd-ror-"))
+    outside = await fs.mkdtemp(path.join(os.tmpdir(), "etymd-ror-out-"))
+    await fs.writeFile(
+      path.join(dir, "package.json"),
+      JSON.stringify({ name: "scratched", private: true }),
+      "utf8",
+    )
+    // The entry that turns a cache write into an escape: .etymd exists (so the engine's
+    // cache condition fires under --no-ledger) but points outside the audited root.
+    await fs.symlink(outside, path.join(dir, ".etymd"))
+  })
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true })
+    await fs.rm(outside, { recursive: true, force: true })
+  })
+
+  it("PINNED: --no-ledger alone still writes the scan cache through the symlink — the hazard this contract exists for", async () => {
+    // Documents the uncovered behavior, not a promise: --no-ledger spares the LEDGER, and the
+    // cache write follows the entry wherever it points. This arm is the falsifier for the
+    // next: the same run with readOnlyRoot must leave the target empty.
+    await runAudit(dir, { persistLedger: false })
+    await fs.access(path.join(outside, "cache", "facts.json"))
+  })
+
+  it("PINNED: readOnlyRoot writes nothing — the target of the link gains no file", async () => {
+    await runAudit(dir, { persistLedger: false, readOnlyRoot: true })
+    expect(await fs.readdir(outside)).toEqual([])
+  })
+})
+
+describe("the written ledger describes its own format", () => {
+  let dir: string
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), "etymd-fmt-"))
+    await fs.writeFile(
+      path.join(dir, "package.json"),
+      JSON.stringify({ name: "stamped", private: true }),
+      "utf8",
+    )
+  })
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true })
+  })
+
+  it("a fresh audit run writes a ledger.json whose own bytes name the grammar and the closing rule", async () => {
+    await runAudit(dir) // full run: every lens, no filters — the only run that persists
+    const raw = await fs.readFile(path.join(dir, ".etymd", "ledger.json"), "utf8")
+    // The legend precedes the rows it explains, so a fresh reader cannot miss it.
+    expect(raw.indexOf('"format"')).toBeLessThan(raw.indexOf('"entries"'))
+    const stamp = JSON.parse(raw).format
+    // What a hand-written beside-it README had to carry: what the file is, the row shape,
+    // the vocabularies, and what closing a row requires — derivable from the file alone.
+    expect(stamp.file).toMatch(/etymd audit/)
+    expect(stamp.file).toMatch(/schema version 1/)
+    expect(stamp.file).toMatch(/cache\//)
+    expect(stamp.row).toMatch(/<lens>\/<class>:<file>/)
+    expect(stamp.row).toMatch(/checkedAgainst/)
+    expect(stamp.tier).toContain("risk")
+    expect(stamp.tier).toContain("gap")
+    expect(stamp.tier).toContain("polish")
+    expect(stamp.status).toContain("open")
+    expect(stamp.status).toContain("regressed")
+    expect(stamp.lifecycle).toMatch(/done/)
+    expect(stamp.lifecycle).toMatch(/regressed/)
+  })
+
+  it("a stale or foreign format stamp is refreshed, not preserved", async () => {
+    await fs.mkdir(path.join(dir, ".etymd"), { recursive: true })
+    // Written the way a pre-stamp or hand-edited file looks: a format field that no
+    // longer describes the grammar this run writes.
+    await fs.writeFile(
+      path.join(dir, ".etymd", "ledger.json"),
+      JSON.stringify({ version: 1, format: { file: "hand-written note" }, entries: [] }),
+      "utf8",
+    )
+    await runAudit(dir)
+    const stamp = JSON.parse(
+      await fs.readFile(path.join(dir, ".etymd", "ledger.json"), "utf8"),
+    ).format
+    expect(stamp.file).not.toBe("hand-written note")
+    expect(stamp.row).toMatch(/<lens>\/<class>:<file>/)
+  })
+
+  it("writeLedger alone stamps, so every write path carries it", async () => {
+    const { ledger } = reconcileLedger({ version: 1, entries: [] }, [f("l/a")], "2026-01-01")
+    await writeLedger(dir, ledger)
+    const onDisk = JSON.parse(await fs.readFile(path.join(dir, ".etymd", "ledger.json"), "utf8"))
+    expect(onDisk.format.lifecycle).toMatch(/done/)
+    expect(onDisk.entries.map((e: { id: string }) => e.id)).toEqual(["l/a"])
   })
 })
