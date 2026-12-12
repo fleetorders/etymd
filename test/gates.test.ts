@@ -244,6 +244,130 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the written tier is derived a
   })
 })
 
+describe.skipIf(!existsSync(CLI))(
+  "etymd gates — the repo-owned seam cannot damage the repository",
+  () => {
+    it("PINNED: a pre-push seam building a fixture repo cannot re-initialise the real one", async () => {
+      // The incident class this guard exists for: git exports GIT_DIR to every hook (a linked
+      // worktree's gitdir, with no GIT_WORK_TREE beside it), the seam's test builds a scratch
+      // repo with `git -C <tmp> init`, and the child git IGNORES its -C — it re-initialises the
+      // REAL repository and, because that gitdir does not end in /.git, guesses the clone bare:
+      // core.bare=true lands in the shared config and every checkout of the clone then refuses
+      // every command. The seam call runs scrubbed (run_gate), so the child git resolves the
+      // repository from its own working directory again; the tripwire would catch it besides.
+      await baseRepo()
+      await gates()
+      const wt = path.join(dir, "wt")
+      await pExecFile("git", ["worktree", "add", "-q", wt, "-b", "side"], {
+        cwd: dir,
+        env: GIT_ENV,
+      })
+      const seam = path.join(dir, ".githooks", "pre-push.local")
+      await fs.writeFile(
+        seam,
+        '#!/bin/sh\ns=$(mktemp -d)\ngit -C "$s" init -q || true\nrm -rf "$s"\n',
+      )
+      await fs.chmod(seam, 0o755)
+      const cfg = path.join(dir, ".git", "config")
+      const head = await revParse("HEAD")
+      // The push runs from the linked worktree: GIT_DIR names the worktree's gitdir, exactly as
+      // git exports it — the environment that carried the defect.
+      const worktreeEnv = {
+        ...(await stubEnv()),
+        GIT_DIR: path.join(dir, ".git", "worktrees", "wt"),
+      }
+      // Control — the same seam OUTSIDE the hook (the pre-scrub shape) does the damage, proving
+      // the hazard is live in this setup so the hook run below cannot pass vacuously.
+      await pExecFile(seam, [], { cwd: wt, env: worktreeEnv })
+      expect((await pExecFile("git", ["config", "--file", cfg, "core.bare"])).stdout.trim()).toBe(
+        "true",
+      )
+      await pExecFile("git", ["config", "--file", cfg, "core.bare", "false"])
+      // The push itself: same environment, now through the generated hook.
+      const refsFile = path.join(dir, ".pushed-refs")
+      await fs.writeFile(refsFile, update("side", head, ZERO) + "\n")
+      await pExecFile(
+        "sh",
+        ["-c", '"$1" origin url < "$2"', "sh", path.join(dir, ".githooks", "pre-push"), refsFile],
+        { cwd: wt, env: worktreeEnv },
+      )
+      expect((await pExecFile("git", ["config", "--file", cfg, "core.bare"])).stdout.trim()).toBe(
+        "false",
+      )
+      expect(await revParse("HEAD")).toBe(head)
+    })
+
+    it("PINNED: the commit-time seam still reads the --only index — no blanket scrub", async () => {
+      // The counter-design, refused on purpose: scrubbing the pre-commit seam the way pre-push
+      // is scrubbed would blind a staged-file guard to git's temporary index. `git commit --only
+      // <path>` hands the hook GIT_INDEX_FILE pointing at an index of HEAD plus that one path;
+      // a seam reading `git diff --cached` must see THAT index, not the real one holding
+      // everything staged.
+      await baseRepo()
+      await write("a.txt", "base\n")
+      await commitAll("chore: base")
+      await gates()
+      await write("b.txt", "b\n")
+      await write("c.txt", "c\n")
+      // The two files only — `git add .` would stage the generated .githooks too.
+      await pExecFile("git", ["add", "b.txt", "c.txt"], { cwd: dir })
+      // Control: outside the hook, the same staged read sees both files.
+      const staged = await pExecFile("git", ["diff", "--cached", "--name-only"], { cwd: dir })
+      expect(staged.stdout.trim().split("\n").sort()).toEqual(["b.txt", "c.txt"])
+      await fs.writeFile(
+        path.join(dir, ".githooks", "pre-commit.local"),
+        '#!/bin/sh\ngit diff --cached --name-only > "$(dirname "$0")/../SEAM_INDEX"\n',
+      )
+      await fs.chmod(path.join(dir, ".githooks", "pre-commit.local"), 0o755)
+      await pExecFile("git", ["commit", "-q", "--only", "c.txt", "-m", "test: only c"], {
+        cwd: dir,
+        env: GIT_ENV,
+      })
+      const seen = (await fs.readFile(path.join(dir, "SEAM_INDEX"), "utf8")).trim()
+      expect(seen).toBe("c.txt")
+      // The commit took only c, and b is still staged — the --only flow completed untouched.
+      const names = await pExecFile("git", ["show", "--name-only", "--format=", "HEAD"], {
+        cwd: dir,
+      })
+      expect(names.stdout.trim()).toBe("c.txt")
+      expect(
+        (await pExecFile("git", ["diff", "--cached", "--name-only"], { cwd: dir })).stdout,
+      ).toBe("b.txt\n")
+    })
+
+    it("PINNED: a seam that rewrites the repository is refused, naming the change and the remedy", async () => {
+      // The scrub covers the known vector; the tripwire covers every other one, whatever the
+      // cause. A seam that flips core.bare on purpose exits 0 — its own checks "passed" — and
+      // the hook still refuses, because a repository rewritten by its own gate is damage no
+      // green check excuses.
+      await baseRepo()
+      await gates()
+      await fs.writeFile(
+        path.join(dir, ".githooks", "pre-push.local"),
+        "#!/bin/sh\ngit config core.bare true\n",
+      )
+      await fs.chmod(path.join(dir, ".githooks", "pre-push.local"), 0o755)
+      const head = await revParse("HEAD")
+      let refusal: { code: number; stderr: string } | undefined
+      try {
+        await runPrePush(await stubEnv(), update("main", head, ZERO))
+      } catch (e) {
+        const err = e as { code: number; stderr: string }
+        refusal = { code: err.code, stderr: err.stderr ?? "" }
+      }
+      expect(refusal?.code).toBe(1)
+      expect(refusal?.stderr).toContain("changed the repository itself")
+      expect(refusal?.stderr).toContain("core.bare: 'false' → 'true'")
+      // The refusal names the remedy in the form that still runs once the repo reads bare.
+      // git resolves the physical path (/var → /private/var on macOS), so the assertion reads
+      // the config through the same resolution.
+      expect(refusal?.stderr).toContain(
+        `git config --file "${await fs.realpath(path.join(dir, ".git", "config"))}" core.bare false`,
+      )
+    })
+  },
+)
+
 // Behavioral runs below prove blocking/clean against the REAL checker — only where it exists.
 let hasShellcheck = false
 try {

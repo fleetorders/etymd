@@ -357,8 +357,66 @@ fi`
  *
  * Delete the companion and its checks stop running — which is what deleting a file means. Etymd
  * does not police a file it does not own.
+ *
+ * What the pack DOES police is the one damage a repo-owned guard can do to the repository
+ * itself: a guard whose tests build fixture repositories can hand git's exported names to a
+ * child git, which then ignores its own cwd and re-initialises or rewrites the REAL repo —
+ * a linked worktree's gitdir does not end in /.git, so git guesses the clone bare, writes
+ * core.bare=true into the shared config, and every checkout of the clone refuses every
+ * command until it is repaired by hand. So every seam call is wrapped in a tripwire (below)
+ * and, where the hook's own steps allow it, runs scrubbed.
  */
-function localHookCall(hook: string, feedRefs = false): string {
+function seamTripwireRecord(): string {
+  return `  # Tripwire, first half: the repository's identity — core.bare, HEAD, the common config's
+  # bytes — recorded before the guard runs. A repo-owned guard may CHECK anything; changing the
+  # repository itself is the one damage this hook must not let through silently, whatever the
+  # cause. The reads run with the hook's own environment, deliberately unscrubbed: they must
+  # see THIS repository even when the hook's cwd reaches it only through GIT_DIR, and they
+  # anchor the config absolutely — a guard cannot move the hook's cwd, but the record must not
+  # depend on where later reads resolve from.
+  trip_cfg="$(git rev-parse --git-common-dir 2>/dev/null)/config"
+  case $trip_cfg in
+    (/*) ;;
+    (*) trip_cfg="$PWD/$trip_cfg" ;;
+  esac
+  trip_bare=$(git config --file "$trip_cfg" core.bare 2>/dev/null || true)
+  trip_head=$(git rev-parse HEAD 2>/dev/null || true)
+  trip_hash=$(git hash-object "$trip_cfg" 2>/dev/null || true)`
+}
+
+/** The tripwire's compare half. Emitted after the seam call; names the change and its remedy
+ *  on refusal. Split from the record because the call between them differs per hook. */
+function seamTripwireCompare(hook: string): string {
+  return `  # Tripwire, second half: re-read the identity and compare. The guard's own checks may all
+  # have passed — a repository rewritten by its own gate is still damage, and a green exit
+  # over it would be the hook certifying the wound. The refusal names what changed and how to
+  # restore it. --file, rev-parse and reflog keep working where plain git commands refuse
+  # (once core.bare reads true, even git status declines), so the remedies are given in the
+  # --file form that still runs.
+  trip_bare_after=$(git config --file "$trip_cfg" core.bare 2>/dev/null || true)
+  trip_head_after=$(git rev-parse HEAD 2>/dev/null || true)
+  trip_hash_after=$(git hash-object "$trip_cfg" 2>/dev/null || true)
+  if [ "$trip_bare" != "$trip_bare_after" ] || [ "$trip_head" != "$trip_head_after" ] || [ "$trip_hash" != "$trip_hash_after" ]; then
+    echo "✗ etymd: the repo-owned guard .githooks/${hook}.local changed the repository itself — a guard may check the repo, never rewrite it; refusing" >&2
+    if [ "$trip_bare" != "$trip_bare_after" ]; then
+      echo "  core.bare: '\${trip_bare:-<unset>}' → '\${trip_bare_after:-<unset>}'" >&2
+      if [ -n "$trip_bare" ]; then
+        echo "  restore: git config --file \\"$trip_cfg\\" core.bare $trip_bare" >&2
+      else
+        echo "  restore: git config --file \\"$trip_cfg\\" --unset core.bare" >&2
+      fi
+    fi
+    if [ "$trip_head" != "$trip_head_after" ]; then
+      echo "  HEAD moved: \${trip_head:-<unborn>} → \${trip_head_after:-<unborn>}; git reflog holds the history and git reset --hard <sha> restores (after core.bare, if both moved)" >&2
+    fi
+    if [ "$trip_hash" != "$trip_hash_after" ]; then
+      echo "  the repository config \\"$trip_cfg\\" changed (hash $trip_hash → $trip_hash_after); review it with git config --file \\"$trip_cfg\\" --list" >&2
+    fi
+    exit 1
+  fi`
+}
+
+function localHookCall(hook: string, feedRefs = false, scrubbed = false): string {
   // pre-push alone receives the pushed refs on stdin, and the shell gate below reads them too —
   // whichever consumed stdin directly would starve the other, so they are captured once and fed
   // to each.
@@ -384,26 +442,42 @@ else
 fi
 `
     : ""
+  // The seam's environment contract, said to the guard's author where they will read it.
+  const advice = scrubbed
+    ? `# The call runs scrubbed of git's exported GIT_* names (run_gate, above): git exports them
+# to every hook, a child git inheriting them ignores its cwd, and a guard whose tests build
+# fixture repositories would operate on the REAL repository — the scrub is the hook's, so a
+# push-side guard needs none of its own. A guard that genuinely means this repository finds it
+# again from the working directory: this hook's cwd is the work tree's top.`
+    : `# The call is deliberately NOT scrubbed: git points this hook at the temporary index of
+# \`git commit --only\` / \`-o\` / \`-a\` through GIT_INDEX_FILE, and a guard's staged-file reads NEED
+# that name — a blanket scrub here would read the wrong index. A guard whose tests build
+# fixture repositories scrubs per child instead, wrapping that one command in git's own list of
+# the repo-local names it exports:
+#   ( for v in $(git rev-parse --local-env-vars); do unset "$v"; done; <your command> )`
+  // How the guard is invoked. A push-side seam runs scrubbed of git's exported names; the
+  // commit-time seams must not (below).
+  const invoke = scrubbed ? `run_gate "$LOCAL" "$@"` : `"$LOCAL" "$@"`
   const call = feedRefs
-    ? `# The guard reads the same stdin protocol git uses — one record per line, never a
-# blank one. A manual or empty push hands it a true empty stream from /dev/null, not the
-# single blank line feeding an empty string would emit: a strictly-parsing guard must not
-# see one malformed record where git itself sends zero, and a stdin-reading guard must hit
-# EOF at once instead of the keyboard the capture above exists to avoid.
-if [ -n "$refs" ]; then
-  printf '%s\\n' "$refs" | "$LOCAL" "$@" || exit 1
-else
-  "$LOCAL" "$@" </dev/null || exit 1
-fi`
-    : `"$LOCAL" "$@" || exit 1`
+    ? `  # The guard reads the same stdin protocol git uses — one record per line, never a
+  # blank one. A manual or empty push hands it a true empty stream from /dev/null, not the
+  # single blank line feeding an empty string would emit: a strictly-parsing guard must not
+  # see one malformed record where git itself sends zero, and a stdin-reading guard must hit
+  # EOF at once instead of the keyboard the capture above exists to avoid.
+  if [ -n "$refs" ]; then
+    printf '%s\\n' "$refs" | ${invoke} || exit 1
+  else
+    ${invoke} </dev/null || exit 1
+  fi`
+    : `  ${invoke} || exit 1`
   return `# Repo-owned checks. This file is generated and will be overwritten; \`.githooks/${hook}.local\`
 # is yours — etymd never reads, writes, or regenerates it. Put project-specific guards there.
-# A guard running tests that build fixture repositories should scrub git's exported GIT_* names
-# first — a child git inherits them and ignores its cwd, so the suite would hit the real repo:
-#   env $(env | grep -o '^GIT_[A-Za-z0-9_]*' | sed 's/^/-u /') <your command>
+${advice}
 LOCAL="$(dirname "$0")/${hook}.local"
 ${refsCapture}if [ -x "$LOCAL" ]; then
-  ${call}
+${seamTripwireRecord()}
+${call}
+${seamTripwireCompare(hook)}
 fi`
 }
 
@@ -1359,7 +1433,10 @@ fi`
  * The shellcheck step is deliberately NOT routed through it: its git enumerations must see
  * the real repo the push runs from. The audit step IS routed through it: it runs inside a
  * materialised worktree of the pushed tip, where a child git inheriting git's exported
- * names would ignore the worktree it stands in and read the pushing checkout instead.
+ * names would ignore the worktree it stands in and read the pushing checkout instead. The
+ * repo-owned seam call is routed through it too: a guard whose tests build fixture
+ * repositories inherits the same hazard, and the runner is emitted before the seam so the
+ * function exists where the seam calls it.
  */
 const SCRUBBED_RUNNER = `
 # Gate steps run scrubbed of git's exported GIT_* names: a child git that inherits them ignores
@@ -1728,7 +1805,8 @@ fi`
 
 ${prePushContentGatePreflight(selfBuild)}
 
-${localHookCall("pre-push", true)}${runner}
+${runner}${localHookCall("pre-push", true, true)}
+
 ${body}${shellStep}
 ${auditStep}
 
