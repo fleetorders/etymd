@@ -823,12 +823,20 @@ for entry do
   # CRLF must still classify, or the script leaves every bucket — unchecked, unexcluded,
   # undisclosed. LC_ALL=C: the line is bytes, possibly not text in the caller's locale. A first
   # line with no shebang prints nothing.
-  interp=$(LC_ALL=C awk 'NR == 1 {
+  # The mode beside the name says whether the checker itself can read the dialect off that
+  # first line: DIRECT when the interpreter is the shebang's own word (or sits immediately
+  # after env), INDIRECT when it was reached through env's options and settings or through an
+  # applet runner (busybox) — lines the checker answers SC1008 for, an ERROR over this gate's
+  # blocking bar on a script that is clean. Those scripts stage to a dialect-named list and the
+  # run below names the dialect explicitly; the classifier read it, so the checker does not
+  # have to.
+  interp_line=$(LC_ALL=C awk 'NR == 1 {
       if (substr($0, 1, 2) != "#!") exit
       line = substr($0, 3)
       gsub(/[\\t\\r]/, " ", line)
       n = split(line, w, " ")
       i = 1
+      mode = "direct"
       name = w[1]
       sub(/.*\\//, "", name)
       if (name == "env") {
@@ -839,11 +847,14 @@ for entry do
         }
         name = (i <= n) ? w[i] : ""
         sub(/.*\\//, "", name)
+        if (i > 2) mode = "indirect"
       }
-      if (name == "busybox") name = (i + 1 <= n) ? w[i + 1] : ""
-      print name
+      if (name == "busybox") { name = (i + 1 <= n) ? w[i + 1] : ""; mode = "indirect" }
+      print mode, name
       exit
     }' "$work/first-line") || exit 1
+  mode="\${interp_line%% *}"
+  interp="\${interp_line#* }"
   case $interp in
     (sh|bash|dash|ksh|sh[0-9]*|bash[0-9]*|dash[0-9]*|ksh[0-9]*|sh-[0-9]*|bash-[0-9]*|dash-[0-9]*|ksh-[0-9]*)
       # ksh is in the checked set, not the excluded bucket: the checker names ksh among its
@@ -858,7 +869,20 @@ for entry do
         echo "etymd: cannot stage tracked file for shellcheck: $file" >&2
         exit 1
       }
-      printf "./%s\\0" "$file" >> "$work/scripts" || exit 1
+      if [ "$mode" = indirect ]; then
+        # The dialect this gate already read off the shebang — the checker cannot (SC1008 on
+        # that line itself, an ERROR over this gate's bar on a script that is clean) — so the
+        # script joins the list that runs with the dialect named explicitly.
+        case $interp in
+          (bash*) sc_dia="bash" ;;
+          (dash*) sc_dia="dash" ;;
+          (ksh*) sc_dia="ksh" ;;
+          (*) sc_dia="sh" ;;
+        esac
+        printf "./%s\\0" "$file" >> "$work/scripts-env-$sc_dia" || exit 1
+      else
+        printf "./%s\\0" "$file" >> "$work/scripts" || exit 1
+      fi
       printf . >> "$work/count" || exit 1 ;;
     (mksh|pdksh|oksh|lksh)
       # The ksh family's other names are ksh to their authors, and are checked, never
@@ -1134,6 +1158,8 @@ if command -v shellcheck >/dev/null 2>&1; then
         exit 1
       fi
       : > "$shellcheck_tmp/scripts" && : > "$shellcheck_tmp/scripts-ksh" \\
+        && : > "$shellcheck_tmp/scripts-env-sh" && : > "$shellcheck_tmp/scripts-env-bash" \\
+        && : > "$shellcheck_tmp/scripts-env-dash" && : > "$shellcheck_tmp/scripts-env-ksh" \\
         && : > "$shellcheck_tmp/count" && : > "$shellcheck_tmp/ksh-alias-count" \\
         && : > "$shellcheck_tmp/zsh-count" && : > "$shellcheck_tmp/other-count" \\
         && : > "$shellcheck_tmp/skip-count" || exit 1
@@ -1390,6 +1416,19 @@ if command -v shellcheck >/dev/null 2>&1; then
           echo "› shellcheck: $((ksh_alias_count)) of them under the ksh family's aliases (mksh, pdksh, oksh, lksh) — the checker does not know those shebangs, so that list runs with the ksh dialect named explicitly"
         fi
         sc_run "$shellcheck_tmp/scripts-ksh" --shell=ksh
+        # Shebangs that name their interpreter only through env's options and settings
+        # (env -S -u HOME bash -e) or an applet runner (busybox sh): the classifier read the
+        # dialect, the checker cannot recover it from that line — it answers SC1008 at ERROR
+        # severity, over this gate's bar, on a script that is clean. Those lists run with the
+        # dialect named explicitly, the same shape as the ksh aliases above.
+        for sc_dia in sh bash dash ksh; do
+          sc_env_list="$shellcheck_tmp/scripts-env-$sc_dia"
+          if [ -s "$sc_env_list" ]; then
+            sc_env_n=$(tr -cd '\\0' < "$sc_env_list" | wc -c) || exit 1
+            echo "› shellcheck: $((sc_env_n)) script(s) name their interpreter only through env options or an applet runner — the checker cannot read a dialect from that shebang, so they run with the $sc_dia dialect named explicitly"
+            sc_run "$sc_env_list" "--shell=$sc_dia"
+          fi
+        done
       fi
       rm -rf "$tree" || {
         # The checks passed; only the removal failed. A bare nonzero exit here read as a gate
@@ -1604,6 +1643,17 @@ if [ -n "$etymd_bin" ]; then
   # same trusted, absolutised binary the audit itself runs; the pusher's own override, if
   # any, stays theirs.
   CONTENT_GATE=\${CONTENT_GATE:-$etymd_bin}
+  # A RELATIVE override was validated against THIS checkout (the preflight's -x test ran from
+  # the hook's cwd); the audit below runs with the materialised tree as its working
+  # directory, where the same relative name resolves against the PUSHED TIP — a different
+  # file, possibly different bytes, that the validation never saw, executed with the
+  # pusher's permissions. Anchored to the pushing checkout here, before any cd, so the
+  # audit resolves the binary this hook checked.
+  case $CONTENT_GATE in
+    ("") ;;
+    (/*) ;;
+    (*) CONTENT_GATE="$PWD/$CONTENT_GATE" ;;
+  esac
   export CONTENT_GATE
   (
     audit_tmp=$(mktemp -d) || exit 1

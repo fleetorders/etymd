@@ -160,12 +160,20 @@ for entry do
   # CRLF must still classify, or the script leaves every bucket — unchecked, unexcluded,
   # undisclosed. LC_ALL=C: the line is bytes, possibly not text in the caller's locale. A first
   # line with no shebang prints nothing.
-  interp=$(LC_ALL=C awk 'NR == 1 {
+  # The mode beside the name says whether the checker itself can read the dialect off that
+  # first line: DIRECT when the interpreter is the shebang's own word (or sits immediately
+  # after env), INDIRECT when it was reached through env's options and settings or through an
+  # applet runner (busybox) — lines the checker answers SC1008 for, an ERROR over this gate's
+  # blocking bar on a script that is clean. Those scripts stage to a dialect-named list and the
+  # run below names the dialect explicitly; the classifier read it, so the checker does not
+  # have to.
+  interp_line=$(LC_ALL=C awk 'NR == 1 {
       if (substr($0, 1, 2) != "#!") exit
       line = substr($0, 3)
       gsub(/[\t\r]/, " ", line)
       n = split(line, w, " ")
       i = 1
+      mode = "direct"
       name = w[1]
       sub(/.*\//, "", name)
       if (name == "env") {
@@ -176,11 +184,14 @@ for entry do
         }
         name = (i <= n) ? w[i] : ""
         sub(/.*\//, "", name)
+        if (i > 2) mode = "indirect"
       }
-      if (name == "busybox") name = (i + 1 <= n) ? w[i + 1] : ""
-      print name
+      if (name == "busybox") { name = (i + 1 <= n) ? w[i + 1] : ""; mode = "indirect" }
+      print mode, name
       exit
     }' "$work/first-line") || exit 1
+  mode="${interp_line%% *}"
+  interp="${interp_line#* }"
   case $interp in
     (sh|bash|dash|ksh|sh[0-9]*|bash[0-9]*|dash[0-9]*|ksh[0-9]*|sh-[0-9]*|bash-[0-9]*|dash-[0-9]*|ksh-[0-9]*)
       # ksh is in the checked set, not the excluded bucket: the checker names ksh among its
@@ -195,7 +206,20 @@ for entry do
         echo "etymd: cannot stage tracked file for shellcheck: $file" >&2
         exit 1
       }
-      printf "./%s\0" "$file" >> "$work/scripts" || exit 1
+      if [ "$mode" = indirect ]; then
+        # The dialect this gate already read off the shebang — the checker cannot (SC1008 on
+        # that line itself, an ERROR over this gate's bar on a script that is clean) — so the
+        # script joins the list that runs with the dialect named explicitly.
+        case $interp in
+          (bash*) sc_dia="bash" ;;
+          (dash*) sc_dia="dash" ;;
+          (ksh*) sc_dia="ksh" ;;
+          (*) sc_dia="sh" ;;
+        esac
+        printf "./%s\0" "$file" >> "$work/scripts-env-$sc_dia" || exit 1
+      else
+        printf "./%s\0" "$file" >> "$work/scripts" || exit 1
+      fi
       printf . >> "$work/count" || exit 1 ;;
     (mksh|pdksh|oksh|lksh)
       # The ksh family's other names are ksh to their authors, and are checked, never
@@ -232,4 +256,4 @@ for entry do
       ;;
   esac
 done
-# etymd:generated pack-v41 5dc728df1559d84c
+# etymd:generated pack-v48 18cc7f7f55c3a1d1
