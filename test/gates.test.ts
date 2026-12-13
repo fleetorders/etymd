@@ -2014,13 +2014,21 @@ describe.skipIf(!existsSync(CLI))("etymd gates — zsh is outside shellcheck's r
       update("main", await revParse("HEAD"), await revParse("HEAD~1")),
     )
     const calls = await recorded()
-    expect(calls).toHaveLength(1)
-    expect(calls[0]?.filter((arg) => arg.startsWith("./")).sort()).toEqual([
+    // Two runs, not one: split.sh names its interpreter only through env's options
+    // (env -S bash -e), a first line the checker answers SC1008 for even though the script
+    // is clean — so it joins the dialect-named list that runs with --shell=bash said
+    // explicitly (the ksh-alias shape, generalized), beside the native run of the
+    // direct shebangs.
+    expect(calls).toHaveLength(2)
+    const dialect = calls.find((args) => args.includes("--shell=bash"))
+    expect(dialect?.filter((arg) => arg.startsWith("./"))).toEqual(["./tool/split.sh"])
+    const native = calls.find((args) => !args.includes("--shell=bash"))
+    expect(native?.filter((arg) => arg.startsWith("./")).sort()).toEqual([
       "./tool/five.sh",
       "./tool/plain.sh",
-      "./tool/split.sh",
     ])
     expect(stdout).toContain("2 zsh script(s) excluded")
+    expect(stdout).toContain("only through env options")
     expect(stdout).not.toContain("another interpreter")
   })
 
