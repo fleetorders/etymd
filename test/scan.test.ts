@@ -151,6 +151,40 @@ describe("scanProject", () => {
     expect(facts.hooks.dir).toBe(".githooks")
     expect(facts.hooks.prePush).toBe(true)
   })
+
+  it("reads core.hooksPath from the config files even when the environment pins it", async () => {
+    // The generated pre-push audit pins core.hooksPath=/dev/null through GIT_CONFIG_* so its
+    // own children cannot fire hooks; the audit running inside that env must still see the
+    // repository's real wiring, or every local gate reads as CI-only exactly when the hook is
+    // running it (the false "your repo is lying" class).
+    await write("package.json", JSON.stringify({ name: "demo", scripts: { test: "vitest run" } }))
+    await write(".githooks/pre-push", "#!/bin/sh\nexit 0\n")
+    await initRepo()
+    await gitIn(["config", "core.hooksPath", ".githooks"])
+
+    const pin = {
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.hooksPath",
+      GIT_CONFIG_VALUE_0: "/dev/null",
+    }
+    const saved: Record<string, string | undefined> = {}
+    for (const [k, v] of Object.entries(pin)) {
+      saved[k] = process.env[k]
+      process.env[k] = v
+    }
+    try {
+      const facts = await scanProject(dir)
+      expect(facts.git.hooksPath).toBe(".githooks")
+      expect(facts.hooks.source).toBe("githooks")
+      expect(facts.hooks.dir).toBe(".githooks")
+      expect(facts.hooks.prePush).toBe(true)
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    }
+  })
 })
 
 describe("classifyCommands — realistic script sets", () => {

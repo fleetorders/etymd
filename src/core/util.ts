@@ -68,6 +68,33 @@ export async function git(root: string, args: string[]): Promise<string | null> 
   }
 }
 
+/**
+ * The `GIT_CONFIG_*` variables that override a config read from OUTSIDE the config files:
+ * command-scope entries (`GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`) and
+ * `-c` passthrough (`GIT_CONFIG_PARAMETERS`, set when a parent git hands its options to a child).
+ */
+const CONFIG_OVERRIDE_ENV = /^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/
+
+/**
+ * Run git with those overrides scrubbed, so a `git config` read answers from the config files
+ * (system, global, local, worktree) alone. A hook harness legitimately pins
+ * `core.hooksPath=/dev/null` through the environment to stop its own children firing hooks —
+ * the generated pre-push audit does exactly that — and an effective-config read would then
+ * report the repository's hooks as unwired exactly while it is running them, turning every
+ * local gate into a false CI-only finding. What a scan records about a repository is the
+ * durable file-scoped wiring, never the ambient override.
+ */
+export async function gitFileScopedConfig(root: string, args: string[]): Promise<string | null> {
+  const env = { ...process.env }
+  for (const k of Object.keys(env)) if (CONFIG_OVERRIDE_ENV.test(k)) delete env[k]
+  try {
+    const { stdout } = await pExecFile("git", args, { cwd: root, timeout: 4000, env })
+    return stdout.trim()
+  } catch {
+    return null
+  }
+}
+
 /** Prose word count — the unit etymd measures contract weight in (stable across tokenizers). */
 export function wordCount(text: string): number {
   const m = text.trim().match(/\S+/g)
