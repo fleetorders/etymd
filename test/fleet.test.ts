@@ -549,6 +549,26 @@ describe("fleet — archived entries are records, not members", () => {
     expect(findings.some((f) => f.id === "fleet-manifest/private-path-leak:closed")).toBe(true)
   })
 
+  it("a guarded archived entry with a tracked path is the same leak — the profile IS the private answer", async () => {
+    // The failure being fixed: the leak check keyed on `private: true` alone, but guarded
+    // entries never carry the flag — `profile: "guarded"` implies it, the same predicate
+    // the loader uses — so an archived guarded entry tied its opaque alias to a real
+    // directory through every check.
+    await initRepo("alive", { stateAt: "2026-06-01T09:00:00Z" })
+    const manifestPath = await writeHub([
+      personal("alive"),
+      {
+        name: "c-closed",
+        kind: "repo",
+        profile: "guarded",
+        path: "gone/c-closed",
+        archived: true,
+      },
+    ])
+    const { findings } = await checkManifest(await manifestAt(manifestPath))
+    expect(findings.some((f) => f.id === "fleet-manifest/private-path-leak:c-closed")).toBe(true)
+  })
+
   it("an archived guarded entry's mapped checkout is a record, not an unregistered remote", async () => {
     // The checkout stays under the fleet root after archiving, mapped in the local file (a
     // tracked path is forbidden on a guarded entry): the census must know it, or every check

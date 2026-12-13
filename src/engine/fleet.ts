@@ -316,7 +316,11 @@ export async function checkManifest(
       )
     }
 
-    if (entry.private && entry.path) {
+    // The same privacy predicate the loader uses (a guarded profile IS the private answer —
+    // guarded entries carry no `private: true` of their own): a tracked path on EITHER is a
+    // leak. Checking only the flag let an archived guarded entry tie its alias to a real
+    // directory through every check.
+    if ((entry.private || entry.profile === "guarded") && entry.path) {
       findings.push(
         finding(
           `${FLEET_LENS}/private-path-leak:${entry.name}`,
