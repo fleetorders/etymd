@@ -1551,8 +1551,12 @@ export function generatePrePushHook(
 # it is the rarer failure (a tip that is not the checkout's HEAD, an install refreshed ahead
 # of the commit) and it self-corrects at the next install, while skipping the link would
 # shrink the audit's command coverage on every push. hooksPath is neutralised for the materialisation
-# itself so no hook of the pushed tree runs as a side effect of this read; the audit inside
-# sees the repo's own config. The materialisation and the audit both run scrubbed (run_gate):
+# itself so no hook of the pushed tree runs as a side effect of this read, and pinned for the
+# audit inside (env config set after the scrub): the audit's own git children — a diff
+# refreshing the index read-tree filled — would otherwise fire the pushed tree's
+# post-index-change, the pushed commit's bytes at the pusher's permissions. Only hooksPath is
+# pinned; the rest of the repo's config reaches the audit as before. The materialisation and
+# the audit both run scrubbed (run_gate):
 # a child git inheriting git's exported names ignores the worktree it stands in, so read-tree
 # would write the pushing checkout's index while the audit tree's stayed empty. A push that carries no commits
 # (deletes only) audits nothing, and says so. A ref that resolves to no commit — a tag
@@ -1781,15 +1785,54 @@ if [ -n "$etymd_bin" ]; then
               # tracked link there is never legitimate). A tracked symlink on that path
               # would carry any such write through the link, onto a file outside the
               # worktree this gate built; the invocation runs read-only, but the refusal
-              # stands regardless of vintage: bytes this gate cannot safely place, it will
-              # not certify. (No apostrophes here: this whole script rides inside one
-              # single-quoted string in the emitted hook.)
-              case $file in
+              # stands regardless of vintage: bytes this gate cannot safely place, it
+              # will not certify. The name is case-folded before the test (tr with bare
+              # operands, not the bracket class — this whole script rides inside one
+              # single-quoted string in the emitted hook, so no single-quoted string sits
+              # inside it): a case-folding filesystem answers .ETYMD for .etymd, and the
+              # spelled-out test would carry engine writes through a link the folded one
+              # refuses.
+              file_folded=\$(printf %s "\$file" | tr A-Z a-z)
+              case \$file_folded in
                 (.etymd|.etymd/*)
-                  echo "etymd audit: $file is tracked as a symlink — .etymd is the audit engine state root, and a link there could carry engine writes outside the audit worktree" >&2
+                  echo "etymd audit: \$file is tracked as a symlink — .etymd is the audit engine state root, and a link there could carry engine writes outside the audit worktree" >&2
                   exit 1 ;;
               esac
-              ln -s -- "$(gate_git cat-file blob "\${meta##* }")" "$wt/$file" || exit 1 ;;
+              # A tracked link whose target leaves the audited tree is a read past it: the
+              # audit READS tracked paths and quotes matched text in findings, so a link to
+              # a private workstation file (absolute, or climbing with dot-dot) would put
+              # that content into push output and CI logs. The target is read once, then
+              # absolute targets are refused and relative ones walked LEXICALLY from the
+              # link own directory — dot-dot may climb, never past the audited root. The
+              # walk cannot be redirected mid-path: tracked ancestors were already refused
+              # as symlinks by the guard above, so no segment of the walk resolves through
+              # a link. An in-tree link still links; a link out of the tree refuses the push.
+              link_target=\$(gate_git cat-file blob "\${meta##* }") || exit 1
+              case \$link_target in
+                (/*)
+                  echo "etymd: tracked symlink \$file targets outside the audited tree (\$link_target) — refusing the push rather than reading through it" >&2
+                  exit 1 ;;
+              esac
+              walk=\$dir
+              rest=\$link_target
+              while [ -n "\$rest" ]; do
+                seg=\${rest%%/*}
+                case \$rest in (*/*) rest=\${rest#*/} ;; (*) rest= ;; esac
+                case \$seg in
+                  (""|.) ;;
+                  (..)
+                    case \$walk in
+                      (.)
+                        echo "etymd: tracked symlink \$file targets outside the audited tree (\$link_target) — refusing the push rather than reading through it" >&2
+                        exit 1 ;;
+                      (*)
+                        case \$walk in (*/*) walk=\${walk%/*} ;; (*) walk=. ;; esac ;;
+                    esac ;;
+                  (*)
+                    case \$walk in (.) walk=\$seg ;; (*) walk=\$walk/\$seg ;; esac ;;
+                esac
+              done
+              ln -s -- "\$link_target" "\$wt/\$file" || exit 1 ;;
             (*)
               gate_git cat-file blob "\${meta##* }" > "$wt/$file" || exit 1
               case \${meta%% *} in (100755) chmod +x "$wt/$file" || exit 1 ;; esac ;;
@@ -1824,7 +1867,16 @@ if [ -n "$etymd_bin" ]; then
       # read-only-root contract — the shape any caller auditing a tree it must not modify
       # needs.
       echo "› etymd audit --no-ledger --read-only-root --fail-on ${failOn} (at $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip"), the pushed tip)"
-      if ! (cd "$wt" && PATH=$audit_path && export PATH && run_gate "$etymd_bin" audit --no-ledger --read-only-root --fail-on ${failOn}); then
+      # The audit itself runs with hooks neutralised too, through environment config set
+      # AFTER the run_gate scrub: the materialisation pinned its own git calls, but the
+      # audit spawns git children of its own — a diff that refreshes the index read-tree
+      # filled fires the pushed tree's post-index-change, the pushed commit's bytes at the
+      # pusher's permissions. Env config outranks the repository's own config for every git
+      # child the audit spawns, and /dev/null as hooksPath is the idiom the materialisation
+      # calls above already use; nothing is inherited from the caller, because the values
+      # are set after the scrub. Only hooksPath is pinned — the rest of the repo's config
+      # still reaches the audit unchanged.
+      if ! (cd "$wt" && PATH=$audit_path && export PATH && run_gate env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null "$etymd_bin" audit --no-ledger --read-only-root --fail-on ${failOn}); then
         exit 1
       fi
       # The remove on the success path gets the shellcheck cleanup branch's own treatment:

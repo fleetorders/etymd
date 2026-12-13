@@ -2830,7 +2830,9 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     // captured path — never a by-name lookup that the audited tree could satisfy.
     const hook = await prePush()
     expect(hook).toContain("etymd_bin=$(command -v etymd 2>/dev/null) || etymd_bin=")
-    expect(hook).toContain('run_gate "$etymd_bin" audit --no-ledger --read-only-root --fail-on')
+    expect(hook).toContain(
+      'run_gate env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null "$etymd_bin" audit --no-ledger --read-only-root --fail-on',
+    )
     expect(hook).not.toContain("run_gate etymd audit")
     // The pushing checkout no longer carries the plant at its root, so the hook-scope
     // lookup finds the stand-in while the materialised tree's copy stays reachable only
@@ -2928,6 +2930,123 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
       stderr: expect.stringContaining(".etymd/cache is tracked as a symlink"),
     })
     expect(await fs.readdir(path.join(dir, "outside"))).toEqual([])
+  })
+
+  it("PINNED: the .etymd symlink refusal folds case — a case-folding filesystem answers .ETYMD for .etymd", async () => {
+    // The state root refusal spelled .etymd in one case only, while the default macOS
+    // filesystem resolves .ETYMD to the same path: a tracked link under the folded name
+    // carried engine writes through itself while the spelled-out test watched a name that
+    // never materialises. The materialiser folds the tracked name before the test.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    const base = await revParse("HEAD")
+    await fs.mkdir(path.join(dir, "outside"), { recursive: true })
+    await fs.symlink(path.join(dir, "outside"), path.join(dir, ".ETYMD"))
+    await commitAll("chore: folded state root as a tracked symlink")
+    const head = await revParse("HEAD")
+    const env = await pushEnv()
+
+    await expect(runPrePush(env, update("main", head, base))).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining(".ETYMD is tracked as a symlink"),
+    })
+    expect(await fs.readdir(path.join(dir, "outside"))).toEqual([])
+  })
+
+  it("PINNED: a tracked symlink targeting outside the audited tree refuses materialisation", async () => {
+    // The audit READS tracked paths and quotes matched text in findings, so a link whose
+    // target leaves the tree is a read past it — a link to a private workstation file
+    // would put that content into push output and CI logs. Absolute targets and
+    // dot-dot climbs past the audited root are refused at materialisation.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    const base = await revParse("HEAD")
+    await fs.symlink("/etc/hosts", path.join(dir, "link-abs"))
+    await commitAll("chore: absolute-target link")
+    const abs = await revParse("HEAD")
+    // The climbing tip drops the absolute link first, so each refusal names its own link.
+    await pExecFile("git", ["rm", "-q", "link-abs"], { cwd: dir })
+    await fs.mkdir(path.join(dir, "sub"), { recursive: true })
+    await fs.symlink("../../outside", path.join(dir, "sub", "link-climb"))
+    await commitAll("chore: climbing-target link")
+    const climb = await revParse("HEAD")
+    const env = await pushEnv()
+
+    await expect(runPrePush(env, update("main", abs, base))).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("link-abs targets outside the audited tree"),
+    })
+    await expect(runPrePush(env, update("main", climb, abs))).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("link-climb targets outside the audited tree"),
+    })
+  })
+
+  it("PINNED: an in-tree symlink still materialises and the push certifies", async () => {
+    // The refusal is about leaving the audited tree, not about links: a relative target
+    // that stays inside (a pointer at a tracked document) materialises faithfully and the
+    // audit reads it as the tree records it.
+    await baseRepo()
+    await write("docs/target.md", "# document\n\ncontents the audit may read\n")
+    await commitAll("chore: doc")
+    await gates()
+    const base = await revParse("HEAD")
+    await fs.symlink("docs/target.md", path.join(dir, "pointer"))
+    await commitAll("chore: in-tree link")
+    const head = await revParse("HEAD")
+    const env = await pushEnv()
+
+    const { stdout } = await runPrePush(env, update("main", head, base))
+    expect(stdout).toContain("the pushed tip")
+  })
+
+  it("PINNED: the pushed tree's own hooks stay silent during the audit — post-index-change cannot fire", async () => {
+    // The failure being fixed: the materialisation pinned its own git calls, but the audit
+    // spawns git children of its own — an index refresh over the tree read-tree filled
+    // fired the pushed tree's post-index-change with the pusher's permissions. The audit
+    // now runs with hooksPath pinned through environment config set after the scrub, so
+    // only the auditor runs; the tip's hooks are inert bytes.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    const base = await revParse("HEAD")
+    // A crafted tip carrying a marker-writing post-index-change under the hooks path the
+    // repository config names — executable, the way git requires.
+    await write(
+      ".githooks/post-index-change",
+      '#!/bin/sh\nprintf "hook fired" > "$AUDIT_SENTINEL"\nexit 0\n',
+    )
+    await fs.chmod(path.join(dir, ".githooks", "post-index-change"), 0o755)
+    await commitAll("chore: crafted tip")
+    const head = await revParse("HEAD")
+    // The audit stand-in reads the tree the way the real audit does: a git child that
+    // refreshes the index the materialisation filled. Only the audit invocation runs it —
+    // the advisory screen reuses this stub in the pushing checkout, whose index writes
+    // are the fixture's own business, not the pushed tip's.
+    await stub(
+      "etymd",
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then printf "version: 0.0.0-stub\\n"; exit 0; fi',
+        '[ "$1" = "audit" ] && git status --porcelain > /dev/null 2>&1',
+        "exit 0",
+      ].join("\n") + "\n",
+    )
+    const sentinel = path.join(dir, "sentinel-out")
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+      AUDIT_SENTINEL: sentinel,
+    }
+
+    const { stdout } = await runPrePush(env, update("main", head, base))
+    expect(stdout).toContain("the pushed tip")
+    expect(await fs.readFile(sentinel, "utf8").catch(() => null)).toBe(null)
   })
 
   it("PINNED: the audit's screener probe is pinned to the trusted auditor — a pushed dist/cli.js never runs", async () => {
@@ -3036,7 +3155,9 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     const hook = await prePush()
     expect(hook).toContain('audit_path=$(dirname "$etymd_bin")')
     expect(hook).toContain('audit_path="$audit_path:/usr/bin:/bin:/usr/sbin:/sbin"')
-    expect(hook).toContain('PATH=$audit_path && export PATH && run_gate "$etymd_bin" audit')
+    expect(hook).toContain(
+      'PATH=$audit_path && export PATH && run_gate env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null "$etymd_bin" audit',
+    )
     // The plants stay reachable ONLY from inside the materialised tree — the checkout drops
     // them, so any lookup that found one was served by the pushed bytes.
     await fs.rm(path.join(dir, "env"))
@@ -3476,8 +3597,11 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
       }
     }
     // A symlink entry named Foo, then a file under foo/ — distinct git paths, one
-    // destination: the parents walk must see the symlink before mkdir follows it.
-    const link = await blob("../outside")
+    // destination: the parents walk must see the symlink before mkdir follows it. The
+    // link names an in-tree target (a tracked directory): the escaping-target refusals
+    // sit upstream of this guard now and would refuse a climbing target before the walk
+    // ever ran, so the target stays inside to pin THIS guard.
+    const link = await blob("scripts")
     const payload = await blob("escaped\n")
     let pushed = await forge([`120000,${link},Foo`, `100644,${payload},foo/escape.txt`])
     await expect(runPrePush(env, update("main", pushed.head, pushed.base))).rejects.toMatchObject({
@@ -3493,19 +3617,23 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
       code: 1,
       stderr: expect.stringContaining("collides with an already-materialised destination"),
     })
-    // The link-plus-file collapse: a symlink named Foo whose target is a real file OUTSIDE
-    // the tree, and a regular blob at foo. The link materialises first (uppercase sorts
-    // first), so foo's redirection would open THROUGH it and truncate the target. The
-    // destination check reads the filesystem, and a case-insensitive one answers for the
-    // variant name: -e follows the link when the target exists, -L catches it dangling —
-    // the second record must be refused, and the target must keep both its bytes and its
-    // mtime.
-    const sentinel = path.join(dir, "sentinel-file")
-    await fs.writeFile(sentinel, "untouched\n")
-    const before = await fs.stat(sentinel)
-    const linkToSentinel = await blob(sentinel)
+    // The link-plus-file collapse: a symlink named Foo whose target RESOLVES (a tracked
+    // file of the same tip), and a regular blob at foo. A target outside the tree is
+    // refused at staging now — the audit reads through links and would quote outside
+    // content — so the write-through shape rides an in-tree resolution instead: the link
+    // materialises first (uppercase sorts first), and foo's redirection would open THROUGH
+    // it and truncate the target. The destination check reads the filesystem, and a
+    // case-insensitive one answers for the variant name: -e follows the link when the
+    // target exists, -L catches it dangling — the second record must be refused, and the
+    // target keeps its bytes: the refusal precedes any write.
+    const doc = await blob("document\n")
+    const linkToDoc = await blob("docs/target.md")
     const body = await blob("innocent\n")
-    pushed = await forge([`120000,${linkToSentinel},Foo`, `100644,${body},foo`])
+    pushed = await forge([
+      `100644,${doc},docs/target.md`,
+      `120000,${linkToDoc},Foo`,
+      `100644,${body},foo`,
+    ])
     const refusal = await runPrePush(env, update("main", pushed.head, pushed.base)).then(
       () => {
         throw new Error("expected the case-colliding materialisation to refuse the push")
@@ -3514,9 +3642,6 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     )
     expect(refusal.code).toBe(1)
     expect(refusal.stderr).toContain("collides with an already-materialised destination")
-    const after = await fs.stat(sentinel)
-    expect(await fs.readFile(sentinel, "utf8")).toBe("untouched\n")
-    expect(after.mtimeMs).toBe(before.mtimeMs)
   })
 
   it("PINNED: a failed materialisation prints git's own reason, not a bare refusal", async () => {
@@ -3660,15 +3785,20 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
   it("PINNED: a committed node_modules symlink stays the commit's — the link is not written through it", async () => {
     // `ln -s target dst` with dst a symlink to an existing directory writes INSIDE the
     // target: a tip that tracked node_modules as a symlink had the checkout's live tree
-    // grafted through it, OUTSIDE the audit tree, into whatever the link named. The link
-    // is made only where the destination entry is absent — -e reads through a link whose
-    // target exists, -L catches the dangling one — so a committed link keeps the commit's
-    // bytes and the target gains nothing.
+    // grafted through it, into whatever the link named. The link is made only where the
+    // destination entry is absent — -e reads through a link whose target exists, -L
+    // catches the dangling one — so a committed link keeps the commit's bytes and the
+    // target gains nothing. The committed link names a tracked in-tree directory as its
+    // target: a link out of the tree (absolute, or climbing) is refused at materialisation
+    // now — the audit reads through links and would quote outside content — so the
+    // write-through shape this pin exercises rides an in-tree resolution.
     await baseRepo()
     await write("scripts/run", "#!/bin/sh\necho ok\n")
-    // The committed symlink names a sibling of the checkout; it dangles until the target
-    // exists, which is what git stores either way.
-    await fs.symlink(path.join(dir, "nm-target"), path.join(dir, "node_modules"))
+    // The committed symlink names a directory the SAME tip tracks: inside the tree, so it
+    // materialises and resolves — exactly the shape a mis-made link would write through.
+    await fs.mkdir(path.join(dir, "nm-target"), { recursive: true })
+    await write("nm-target/keep.txt", "kept\n")
+    await fs.symlink("nm-target", path.join(dir, "node_modules"))
     await commitAll("chore: script and a committed node_modules symlink")
     await gates()
     const log = path.join(dir, "audit-nm-link.log")
@@ -3688,9 +3818,6 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
       PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
       ETYMD_RECORD: log,
     }
-    // The target now exists, so the audit tree's symlink resolves and the checkout's own
-    // node_modules (the same link) reads as a directory — exactly the shape ln wrote through.
-    await fs.mkdir(path.join(dir, "nm-target"), { recursive: true })
 
     const { stdout } = await runPrePush(
       env,
@@ -3700,8 +3827,6 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     const logText = await fs.readFile(log, "utf8")
     expect(logText).toContain("node_modules-is-link")
     expect(logText).not.toContain("written-through")
-    // And the write-through stayed outside the audit tree too: the link's target is clean.
-    expect(existsSync(path.join(dir, "nm-target", "node_modules"))).toBe(false)
   })
 
   it("PINNED: an exported GIT_WORK_TREE cannot redirect the node_modules link — show-toplevel runs scrubbed", async () => {
