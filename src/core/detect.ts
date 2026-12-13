@@ -584,13 +584,18 @@ async function firstLine(file: string): Promise<string> {
 /** `sh`, `bash`, `dash`, `zsh` and the ksh family — via a direct path or `env`. Not `python`,
  * not `node`. The family list mirrors the generated gate's classifier (templates.ts): whatever
  * that gate stages for checking counts here, or a repo whose scripts are all ksh counts zero
- * and the installer silently omits the very step that would have checked them. The env arm
- * skips env's own flags and NAME=value settings the way that classifier does (env -S bash -e
- * is bash): the classifier reads the interpreter as a name past env's options, and an
- * installer that missed those shebangs shipped repos whose only scripts went uncounted —
- * and ungated. */
-const SHELL_SHEBANG =
-  /^#!\s*\/\S*\b(?:(?:ba|da|z)?sh|ksh[0-9-]*|(?:mk|pdk|ok|lk)sh)\b|^#!\s*\/usr\/bin\/env\s+(?:-{1,2}[A-Za-z][A-Za-z0-9_-]*(?:\s+\S+)?\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:(?:ba|da|z)?sh|ksh[0-9-]*|(?:mk|pdk|ok|lk)sh)\b/
+ * and the installer silently omits the very step that would have checked them. That includes
+ * the classifier's versioned and suffixed names (bash5, zsh-5.9, ksh93) — and the name must
+ * run to the interpreter word's END, so a multi-segment path merely CONTAINING a shell name
+ * (`…/bash5/wrapper`, whose interpreter is `wrapper`) still does not count. The env arm skips
+ * env's own flags and NAME=value settings the way that classifier does (env -S bash -e is
+ * bash): the classifier reads the interpreter as a name past env's options, and an installer
+ * that missed those shebangs shipped repos whose only scripts went uncounted — and ungated. */
+const SHELL_NAME =
+  /(?:(?:ba|da|z)?sh|ksh|(?:mk|pdk|ok|lk)sh)(?:[0-9][^\s/]*|-[0-9][^\s/]*)?(?=\s|$)/
+const SHELL_SHEBANG = new RegExp(
+  `^#!\\s*\\/\\S*\\b${SHELL_NAME.source}|^#!\\s*\\/usr\\/bin\\/env\\s+(?:-{1,2}[A-Za-z][A-Za-z0-9_-]*(?:\\s+\\S+)?\\s+|[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*${SHELL_NAME.source}`,
+)
 
 /** Extensions we treat as shell without opening the file. */
 const SHELL_EXT = /\.(?:sh|bash|zsh|ksh)$/

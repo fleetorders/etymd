@@ -341,6 +341,22 @@ describe("detectShellSurface — the executable surface package.json cannot see"
     expect(await detectShellSurface(dir, true)).toEqual({ scripts: 4 })
   })
 
+  it("counts versioned and suffixed family names — the installer and the gate agree on what a shell is", async () => {
+    // The failure being fixed: the detector matched family names only exactly, so an
+    // extensionless #!/usr/local/bin/bash5 script counted zero and `etymd gates` installed
+    // no ShellCheck step at all — the very step the push hook's classifier would have run
+    // on that script. The name may carry the classifier's versioned/suffixed tails, and it
+    // must run to the interpreter word's end: a multi-segment path merely CONTAINING a
+    // shell name has a different interpreter.
+    await write("bin/five", "#!/usr/local/bin/bash5\necho hi\n")
+    await write("bin/zshn", "#!/bin/zsh-5.9\necho hi\n")
+    await write("bin/fifty", "#!/bin/sh50\necho hi\n")
+    await write("bin/notshell", "#!/opt/bash5/wrapper\necho hi\n")
+    await initRepo()
+
+    expect(await detectShellSurface(dir, true)).toEqual({ scripts: 3 })
+  })
+
   it("counts only TRACKED files — an untracked or ignored script is not the repo's surface", async () => {
     await write("tracked.sh", "#!/bin/sh\nexit 0\n")
     await initRepo()
