@@ -9,7 +9,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { readConfig } from "../src/core/config.js"
 import { scanProject } from "../src/core/scan.js"
 import type { LensContext } from "../src/engine/finding.js"
-import { normaliseDecisionOrder, stateFreshnessLens } from "../src/lenses/state-freshness.js"
+import {
+  normaliseDecisionOrder,
+  parseDecisionEntries,
+  stateFreshnessLens,
+} from "../src/lenses/state-freshness.js"
 import { run as runAuditCommand } from "../src/commands/audit.js"
 
 const pExecFile = promisify(execFile)
@@ -18,13 +22,18 @@ const pExecFile = promisify(execFile)
 const MARKER = "<!-- decisions-format: 1 -->"
 
 let dir: string
+/** A second scratch tree a test wants removed with the checkout — set it, and afterEach
+ * takes it too. */
+let extra: string | undefined
 
 beforeEach(async () => {
   dir = await fs.mkdtemp(path.join(os.tmpdir(), "etymd-freshness-"))
+  extra = undefined
 })
 
 afterEach(async () => {
   await fs.rm(dir, { recursive: true, force: true })
+  if (extra) await fs.rm(extra, { recursive: true, force: true })
 })
 
 async function write(rel: string, contents: string) {
@@ -521,6 +530,77 @@ describe("state-freshness — id order and audit --fix", () => {
     )
   })
 
+  it("PINNED: a descending duplicate is both a collision and a disorder — --fix still reorders it", async () => {
+    // The failure being fixed: the order check ran only on a num's first occurrence, so
+    // D-001, D-002, D-001 reported the duplicate but never the disorder — and audit --fix,
+    // which collects its files from id-order findings, left the file exactly as it was.
+    await gitAt(null, ["init", "-q"])
+    const text = `# Decisions\n\n${block(1, "first")}${block(2, "two")}${block(1, "second one")}`
+    await write("DECISIONS.md", text)
+    await commitAll("decisions", "2026-11-01T10:00:00Z")
+    const report = await stateFreshnessLens.run(await ctx())
+    const ids = report.findings.map((f) => f.id)
+    expect(ids).toContain("state-freshness/duplicate-id:DECISIONS.md:D-001")
+    expect(ids).toContain("state-freshness/id-order:DECISIONS.md:D-001")
+
+    await runAuditCommand({ cwd: dir, fix: true })
+    // The stable sort keeps the duplicates adjacent in file order; no id changed.
+    expect(await fs.readFile(path.join(dir, "DECISIONS.md"), "utf8")).toBe(
+      `# Decisions\n\n${block(1, "first")}${block(1, "second one")}${block(2, "two")}`,
+    )
+  })
+
+  it("PINNED: a tilde-fenced example heading is an example, not an entry — no repair can promote it", async () => {
+    // The failure being fixed: the fence scanner knew only backtick fences, so a
+    // tilde-fenced example carrying a `## D-…` heading counted as a real entry — and a
+    // repair cut the file on the example's heading, split the fence, and moved the example
+    // to the top of the record as a real decision.
+    const example =
+      "~~~markdown\n## D-001 fenced example\n\nScope: nothing — this is an example.\n~~~\n\n"
+    const text = `# Decisions\n\n${example}${block(3, "three")}${block(2, "two")}`
+    expect(parseDecisionEntries(text).map((e) => e.id)).toEqual(["D-003", "D-002"])
+    const res = normaliseDecisionOrder(text)
+    expect(res.kind).toBe("fixed")
+    if (res.kind !== "fixed") return
+    // The example stays in the prelude, fence unsplit, entries ordered after it.
+    expect(res.text).toBe(`# Decisions\n\n${example}${block(2, "two")}${block(3, "three")}`)
+  })
+
+  it("PINNED: a four-backtick fence does not close on a three-backtick line", async () => {
+    // The failure being fixed: the scanner toggled fencing on any fence-looking line, so a
+    // four-backtick fence closed at the first three-backtick line inside it — a shell
+    // block inside a fenced example — and every `## D-…` heading after that line counted
+    // as a real entry. A closer must be the same character and at least the opener's
+    // length, with nothing else on the line.
+    const example = "````markdown\n## D-001 example inside\n\n```sh\nexit 0\n```\n\n````\n\n"
+    const text = `# Decisions\n\n${example}${block(3, "three")}${block(2, "two")}`
+    expect(parseDecisionEntries(text).map((e) => e.id)).toEqual(["D-003", "D-002"])
+    const res = normaliseDecisionOrder(text)
+    expect(res.kind).toBe("fixed")
+    if (res.kind !== "fixed") return
+    expect(res.text).toBe(`# Decisions\n\n${example}${block(2, "two")}${block(3, "three")}`)
+  })
+
+  it("PINNED: a symlink planted at the fix's temp path refuses the fix, writing nothing", async () => {
+    // The failure being fixed: the repair opened its temp file without exclusive creation,
+    // so a symlink already sitting at that exact path redirected the replacement's write
+    // past the audit-root check — arbitrary bytes at the link's target — and the copy sat
+    // there with default permissions until the chmod followed.
+    await gitAt(null, ["init", "-q"])
+    const text = `# Decisions\n\n${block(501, "one")}${block(500, "two")}`
+    await write("DECISIONS.md", text)
+    await commitAll("decisions", "2026-11-01T10:00:00Z")
+    const victimDir = await fs.mkdtemp(path.join(os.tmpdir(), "etymd-victim-"))
+    extra = victimDir
+    const victim = path.join(victimDir, "victim.md")
+    await fs.writeFile(victim, "untouched\n", "utf8")
+    await fs.symlink(victim, path.join(dir, `DECISIONS.md.etymd-fix-${process.pid}`))
+    await runAuditCommand({ cwd: dir, fix: true })
+    // The fix was refused; neither the linked target nor the record moved.
+    expect(await fs.readFile(victim, "utf8")).toBe("untouched\n")
+    expect(await fs.readFile(path.join(dir, "DECISIONS.md"), "utf8")).toBe(text)
+  })
+
   it("refuses a file whose D-entries have a non-decision ## section between them", async () => {
     const text = `# Decisions\n\n${block(4, "four")}\n## Appendix\n\nnotes\n\n${block(5, "five")}`
     expect(normaliseDecisionOrder(text)).toEqual({
@@ -626,12 +706,37 @@ describe("state-freshness — id order and audit --fix", () => {
     expect(report.outOfScope ?? []).not.toContain("DECISIONS.md")
   })
 
+  it("PINNED: an unmarked decisions file holds its FIELD classes as unexamined, class by class", async () => {
+    // The failure being fixed: removing the marker stopped the field checks, and the
+    // ledger resolved their tracked findings as fixed while the fields were still absent
+    // and the audit reported the checks as skipped. Each field class is held by a
+    // class-qualified key that matches only its own findings — never the id-sequence ones,
+    // which did run on the same file and may resolve.
+    await write("DECISIONS.md", `# Decisions\n\n${block(501, "one")}${block(500, "two")}`)
+    const report = await stateFreshnessLens.run(await ctx())
+    expect(report.outOfScope ?? []).toEqual([
+      "field-missing:DECISIONS.md",
+      "scope-missing:DECISIONS.md",
+      "revisit-due:DECISIONS.md",
+    ])
+    expect(report.outOfScope ?? []).not.toContain("DECISIONS.md")
+  })
+
   it("PINNED: audit --fix leaves a decisions symlink that resolves outside the audit root alone", async () => {
     // The failure being fixed: the fixer's read and write both followed symlinks, so a
     // checkout linking its decisions file at a shared record in another tree reordered
-    // THAT tree's history. The write is confined to the audit root now.
+    // THAT tree's history. The write is confined to the audit root now. The checkout and
+    // the shared record sit inside ONE uniquely created parent — the old shape wrote
+    // `shared-decisions.md` under a fixed name in the system temp directory, so concurrent
+    // runs overwrote each other's record and cleanup (which removed only the checkout)
+    // left the sibling behind forever.
+    const outer = await fs.mkdtemp(path.join(os.tmpdir(), "etymd-shared-"))
+    extra = outer
+    await fs.rm(dir, { recursive: true, force: true })
+    dir = path.join(outer, "checkout")
+    await fs.mkdir(dir)
     await gitAt(null, ["init", "-q"])
-    const shared = path.join(dir, "..", "shared-decisions.md")
+    const shared = path.join(outer, "shared-decisions.md")
     await fs.writeFile(shared, `# Decisions\n\n${block(501, "one")}${block(500, "two")}`, "utf8")
     await fs.symlink(shared, path.join(dir, "DECISIONS.md"))
     await commitAll("decisions link", "2026-11-01T10:00:00Z")

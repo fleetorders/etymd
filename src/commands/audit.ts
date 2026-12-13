@@ -81,22 +81,32 @@ async function applyMechanicalFixes(
     }
     const res = normaliseDecisionOrder(text)
     if (res.kind === "fixed") {
-      // Conditional on the version read: the sort worked on a snapshot, and an append that
-      // landed between the read and this write would be erased by a blind truncate. The
-      // file is re-read and compared first — a change refuses the fix (re-run takes the
-      // new text); the residual window between this check and the rename is the width of
-      // one write, never the whole sort.
+      // Atomic: a sibling temp file renamed over the target, so an interrupted write can
+      // never leave a half-written record behind. Created EXCLUSIVELY (wx) with restrictive
+      // permissions: anything already sitting at the temp path — a symlink planted there
+      // redirects this write past the audit-root check above — refuses the fix instead, and
+      // the record's copy is never briefly world-readable before the chmod that follows.
+      const st = await fs.stat(absReal).catch(() => null)
+      const tmp = `${absReal}.etymd-fix-${process.pid}`
+      try {
+        await fs.writeFile(tmp, res.text, { encoding: "utf8", mode: 0o600, flag: "wx" })
+      } catch {
+        notes.push(`  ? ${file} could not create its fix temp file — left alone; re-run`)
+        continue
+      }
+      // Conditional on the version read, and compared AFTER the whole replacement is
+      // written: the sort worked on a snapshot, and an append that landed between that read
+      // and this point would be erased by the rename — the comparison catches it, the fix
+      // is refused (re-run takes the new text), and the temp copy is removed. The residual
+      // window is the width of the rename itself, never the sort or the write.
       const nowText = await fs.readFile(absReal, "utf8").catch(() => null)
       if (nowText !== text) {
+        await fs.rm(tmp, { force: true })
         notes.push(`  ? ${file} changed while the fix was computed — left alone; re-run`)
         continue
       }
-      // Atomic: a sibling temp file renamed over the target, so an interrupted write can
-      // never leave a half-written record behind. The original's mode travels to the temp
-      // file first — a rename would otherwise reset it to the process default.
-      const st = await fs.stat(absReal).catch(() => null)
-      const tmp = `${absReal}.etymd-fix-${process.pid}`
-      await fs.writeFile(tmp, res.text, "utf8")
+      // The original's mode travels to the temp file before the rename — a rename would
+      // otherwise reset it to the process default.
       if (st) await fs.chmod(tmp, st.mode)
       await fs.rename(tmp, absReal)
       const moves = res.moves.map((m) => `${m.id} (position ${m.from} → ${m.to})`).join(", ")

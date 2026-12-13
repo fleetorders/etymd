@@ -93,9 +93,14 @@ export async function writeLedger(root: string, ledger: Ledger): Promise<void> {
   await fs.writeFile(target, JSON.stringify(stamped, null, 2) + "\n", "utf8")
 }
 
-/** A finding id names the file it came from: `<lens>/<class>:<file>[:<detail>]`. */
+/** A finding id names the file it came from: `<lens>/<class>:<file>[:<detail>]`. An
+ * outOfScope entry is a file path (matched after the `:` that precedes the file), or
+ * `class:file` to hold one finding class within a file the run otherwise examined — the
+ * class sits after the lens's `/` in the id grammar, so that is where a class-qualified
+ * entry matches (the marker-less decisions file holds its field checks only, so its
+ * id-sequence findings still resolve). */
 function belongsToAny(id: string, paths: string[]): boolean {
-  return paths.some((p) => id.includes(`:${p}`))
+  return paths.some((p) => id.includes(`:${p}`) || id.includes(`/${p}`))
 }
 
 /**

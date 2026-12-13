@@ -69,6 +69,48 @@ describe("reconcileLedger", () => {
     expect(third.ledger.entries.find((e) => e.id === "l/a")?.status).toBe("regressed")
   })
 
+  it("a class-qualified outOfScope key holds one class of a file's findings, not the file", () => {
+    // The failure being fixed: a marker-less decisions file stopped running its field
+    // checks, and the ledger resolved their tracked findings as fixed while the fields
+    // were still absent and the audit reported the checks as skipped. The lens holds
+    // exactly those classes with `class:file` keys — the id checks, which did run on the
+    // same file, still resolve, and a later run whose checks really ran resolves the held
+    // one too.
+    const first = reconcileLedger(
+      empty,
+      [
+        f("state-freshness/id-order:DECISIONS.md:D-500"),
+        f("state-freshness/scope-missing:DECISIONS.md:D-501"),
+      ],
+      "2026-01-01",
+    )
+    // The disorder is fixed (finding gone); the field checks did not run this time.
+    const second = reconcileLedger(
+      first.ledger,
+      [f("state-freshness/scope-missing:DECISIONS.md:D-501")],
+      "2026-01-02",
+      ["id-order:DECISIONS.md"],
+    )
+    expect(second.diff.resolved).toEqual([])
+    expect(second.diff.outOfScope.map((e) => e.id)).toEqual([
+      "state-freshness/id-order:DECISIONS.md:D-500",
+    ])
+    expect(second.diff.stillOpen.map((x) => x.id)).toEqual([
+      "state-freshness/scope-missing:DECISIONS.md:D-501",
+    ])
+    expect(
+      second.ledger.entries.find((e) => e.id === "state-freshness/id-order:DECISIONS.md:D-500")
+        ?.status,
+    ).toBe("open")
+    // The held class was genuinely fixed by the next run that examined it — held, then
+    // resolved, never silently.
+    const third = reconcileLedger(second.ledger, [], "2026-01-03")
+    expect(third.diff.resolved.map((e) => e.id)).toEqual([
+      "state-freshness/scope-missing:DECISIONS.md:D-501",
+      "state-freshness/id-order:DECISIONS.md:D-500",
+    ])
+  })
+
   it("dismissed findings never resurface in the visible set", () => {
     const withDismissed: Ledger = {
       version: 1,

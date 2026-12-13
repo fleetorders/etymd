@@ -121,19 +121,36 @@ function hasField(block: string, name: string): boolean {
 
 /**
  * `## ` heading matches that sit OUTSIDE fenced code blocks — the one scanner the detector
- * and the normaliser both read. A `## D-…` line inside a ``` fence is an EXAMPLE of a
+ * and the normaliser both read. A `## D-…` line inside a fence is an EXAMPLE of a
  * decision, not one: counting it produced phantom entries, and a repair that cut the file
  * on the fence's example heading split the fence and promoted the example to a real
- * decision. A fence opens with a line of backticks (up to three leading spaces; an info
- * string may follow) and closes on the next such line; an unclosed fence fences the rest
- * of the file, so drift there reads as "no more headings" — never as phantom ones.
+ * decision. A fence opens with a line of three or more backticks or tildes (up to three
+ * leading spaces; an info string may follow an OPENER only) and closes on the next line of
+ * the SAME character and at least the SAME length with nothing else on it — the delimiter
+ * and its length are tracked from the opening line, because a toggle that flips on any
+ * fence-looking line closed a four-backtick fence on three backticks (the example inside
+ * leaked out as headings) and never knew tilde fences at all. An unclosed fence fences the
+ * rest of the file, so drift there reads as "no more headings" — never as phantom ones.
  */
 function headingsOutsideFences(text: string): RegExpMatchArray[] {
   const out: RegExpMatchArray[] = []
-  let fenced = false
+  let fence: { char: string; len: number } | null = null
   for (const line of text.matchAll(/^.*$/gm)) {
-    if (/^ {0,3}```/.test(line[0])) fenced = !fenced
-    else if (!fenced && line[0].startsWith("## ")) out.push(line as RegExpMatchArray)
+    const m = /^ {0,3}(`{3,}|~{3,})/.exec(line[0])
+    if (m) {
+      const chars = m[1] as string
+      if (fence === null) {
+        fence = { char: chars[0] as string, len: chars.length }
+      } else if (
+        // A closer must be the same character, at least as long as the opener, and carry no
+        // info string — a ```sh line inside an open four-backtick fence is content, not a close.
+        chars[0] === fence.char &&
+        chars.length >= fence.len &&
+        /^ {0,3}(`{3,}|~{3,})[ \t]*$/.test(line[0])
+      ) {
+        fence = null
+      }
+    } else if (!fence && line[0].startsWith("## ")) out.push(line as RegExpMatchArray)
   }
   return out
 }
@@ -269,8 +286,30 @@ function checkIdSequence(file: string, entries: DecisionEntry[]): Finding[] {
 
   const seen = new Map<number, DecisionEntry>()
   const duplicated = new Set<number>()
+  const flaggedOrder = new Set<string>()
   let prev: DecisionEntry | undefined
   for (const entry of entries) {
+    // Order is checked on EVERY entry, duplicates included: the old shape ran the order
+    // check only on a num's first occurrence, so a descending DUPLICATE (D-001, D-002,
+    // D-001) reported the collision but never the disorder — and `audit --fix`, which
+    // collects its files from id-order findings, left the file exactly as it was. The
+    // stable sort behind --fix already keeps duplicate ids adjacent, so ordering and
+    // renaming stay separate repairs, each reported on its own.
+    if (prev && entry.num < prev.num && !flaggedOrder.has(entry.id)) {
+      flaggedOrder.add(entry.id)
+      findings.push({
+        id: `${LENS_ID}/id-order:${file}:${entry.id}`,
+        lens: LENS_ID,
+        tier: "gap",
+        claim: `${file} lists ${entry.id} after ${prev.id} — ids out of append order`,
+        evidence: [`${file}: ${prev.id} precedes ${entry.id}`],
+        why: "An append-only record reads in id order; out-of-order ids make the newest decision hard to find and the next id hard to pick.",
+        action: `Move the whole block into id order, changing no word and no id (\`etymd audit --fix\` does this mechanically).`,
+        effort: "S",
+        confidence: "high",
+      })
+    }
+    prev = entry
     if (seen.has(entry.num)) {
       if (!duplicated.has(entry.num)) {
         duplicated.add(entry.num)
@@ -288,20 +327,6 @@ function checkIdSequence(file: string, entries: DecisionEntry[]): Finding[] {
       }
     } else {
       seen.set(entry.num, entry)
-      if (prev && entry.num < prev.num) {
-        findings.push({
-          id: `${LENS_ID}/id-order:${file}:${entry.id}`,
-          lens: LENS_ID,
-          tier: "gap",
-          claim: `${file} lists ${entry.id} after ${prev.id} — ids out of append order`,
-          evidence: [`${file}: ${prev.id} precedes ${entry.id}`],
-          why: "An append-only record reads in id order; out-of-order ids make the newest decision hard to find and the next id hard to pick.",
-          action: `Move the whole block into id order, changing no word and no id (\`etymd audit --fix\` does this mechanically).`,
-          effort: "S",
-          confidence: "high",
-        })
-      }
-      prev = entry
     }
   }
   return findings
@@ -485,10 +510,18 @@ export const stateFreshnessLens: Lens = {
         disclosures.push(
           `${a.path} carries no \`${DECISIONS_FORMAT_MARKER}\` marker — format checks skipped (forward-only, never retroactive); id-sequence checks still ran.`,
         )
-        // NOT out of scope: the id-sequence checks above ran on exactly this file, so its
-        // findings were looked at and may resolve. Filing it as unexamined held every
-        // id-order finding open forever — a --fix that reordered the file reported an empty
-        // resolved set while the ledger silently kept the fixed findings as "held".
+        // Coverage is tracked per CLASS, not per file: the id-sequence checks above ran on
+        // exactly this file, so their findings were looked at and may resolve (filing the
+        // whole file as unexamined held every id-order finding open forever — a --fix that
+        // reordered the file reported an empty resolved set). But the field checks did NOT
+        // run, and their tracked findings must not resolve as "fixed" by the removal of the
+        // marker that asked for them — so each field class is held by a class-qualified key
+        // that matches only its own findings, never the id-sequence ones.
+        outOfScope.push(
+          `field-missing:${a.path}`,
+          `scope-missing:${a.path}`,
+          `revisit-due:${a.path}`,
+        )
         continue
       }
       for (const problem of format.problems) disclosures.push(`${a.path}: ${problem}`)
