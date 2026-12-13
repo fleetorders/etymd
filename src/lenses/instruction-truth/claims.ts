@@ -426,6 +426,13 @@ export interface DecisionRefs {
   refs: Map<number, string>
   /** Refs whose every mention names another record (`peer D-050`) — skipped, counted, disclosed. */
   qualifiedSkipped: number
+  /** Mentions inside an illustrative run — the same number repeating between punctuation alone
+   *  (the "(D-001, D-002, D-001)" shape a comment uses to explain an ordering). Real citations
+   *  never cite one ruling twice in one breath; skipped, counted, disclosed, never accused. */
+  illustrativeSkipped: number
+  /** The numbers those mentions name — so a caller holding a WIDER text (a logical comment
+   *  joined across wrapped lines) can pass the example set down to its per-span checks. */
+  illustrativeNums: Set<number>
 }
 
 // Words that may precede a decision reference without naming a DIFFERENT record. Any other
@@ -446,14 +453,51 @@ const LOCAL_REF_LEADINS = new Set(
 /**
  * `D-NNN` decision references a state document makes against the repo's own decision record.
  * A ref counts as local when nothing precedes it but punctuation, connective prose, or a
- * citation verb; one unqualified mention makes the number a live claim.
+ * citation verb; one unqualified mention makes the number a live claim. Mentions inside an
+ * illustrative run — the same number repeating between punctuation alone — are an example
+ * shape, not a citation, and never become claims.
  */
 export function extractDecisionRefs(text: string): DecisionRefs {
-  const byNum = new Map<number, { asWritten: string; local: boolean }>()
-  for (const m of text.matchAll(/\bD-(\d{1,4})\b/g)) {
+  const matches = [...text.matchAll(/\bD-(\d{1,4})\b/g)].filter((m) => {
     const index = m.index ?? 0
     // Part of a larger token (`X-D-3`, `a/D-3`) — an identifier, not a decision reference.
-    if (index > 0 && /[-/_.]/.test(text[index - 1] as string)) continue
+    return !(index > 0 && /[-/_.]/.test(text[index - 1] as string))
+  })
+  // Illustrative runs: consecutive mentions separated by punctuation alone (the ", " of
+  // "(D-001, D-002, D-001)") where some number repeats. A citation never cites the same ruling
+  // twice in one breath; an example demonstrating a shape does exactly that. The whole run is
+  // one example, so every mention in it is skipped — the unrepeated D-002 is as much part of
+  // the example as the repeated D-001s around it.
+  const illustrative = new Set<number>()
+  const illustrativeNums = new Set<number>()
+  for (let i = 0; i < matches.length; i++) {
+    const run = [matches[i] as RegExpMatchArray]
+    while (i + 1 < matches.length) {
+      const end = (matches[i] as RegExpMatchArray).index ?? 0
+      const gap = text.slice(
+        end + (matches[i] as RegExpMatchArray)[0].length,
+        (matches[i + 1] as RegExpMatchArray).index ?? 0,
+      )
+      // A `*` also separates: the continuation prefix of a block-comment line is punctuation
+      // to the run, not prose — "(D-001, D-002,\n * D-001)" is still one example sequence.
+      if (!/^[\s,;()|/[\]&*]*$/.test(gap)) break
+      i += 1
+      run.push(matches[i] as RegExpMatchArray)
+    }
+    const nums = run.map((m) => m[1])
+    if (new Set(nums).size < nums.length) {
+      for (const m of run) illustrative.add(m.index ?? 0)
+      for (const n of nums) illustrativeNums.add(Number(n))
+    }
+  }
+  const byNum = new Map<number, { asWritten: string; local: boolean }>()
+  let illustrativeSkipped = 0
+  for (const m of matches) {
+    if (illustrative.has(m.index ?? 0)) {
+      illustrativeSkipped += 1
+      continue
+    }
+    const index = m.index ?? 0
     const before = text.slice(Math.max(0, index - 48), index)
     const lead = /([A-Za-z][A-Za-z0-9'’-]*)[ \t]+$/.exec(before)?.[1]
     const local = !lead || LOCAL_REF_LEADINS.has(lead.toLowerCase())
@@ -468,7 +512,7 @@ export function extractDecisionRefs(text: string): DecisionRefs {
     if (ref.local) refs.set(num, ref.asWritten)
     else qualifiedSkipped += 1
   }
-  return { refs, qualifiedSkipped }
+  return { refs, qualifiedSkipped, illustrativeSkipped, illustrativeNums }
 }
 
 /** How often each package manager is used in command position — the consistency signal. */

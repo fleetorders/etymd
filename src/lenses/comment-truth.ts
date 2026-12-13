@@ -23,7 +23,7 @@ import {
   extractComments,
   MIXED_LANGUAGE_EXTS,
 } from "./instruction-truth/comments.js"
-import { extractPathClaims } from "./instruction-truth/claims.js"
+import { extractDecisionRefs, extractPathClaims } from "./instruction-truth/claims.js"
 
 // The comment-truth lens: the four claim checkers (script, path, doc, decision) over source-code
 // COMMENTS, not just instruction files — D-013. A comment is a written rule that happens to
@@ -377,6 +377,28 @@ export const commentTruthLens: Lens = {
       filesWithComments += 1
       const rootedDirs = rootedFor(rel)
 
+      // Contiguous comment lines are one logical comment — the same predicate the carry below
+      // uses for a wrapped sentence. The decision-ref check reads each span with its whole
+      // logical comment's illustrative ids, so the wrapped (D-001, D-002, D-001) shape — a
+      // run split across two comment lines — reads as one example sequence, not two dead
+      // citations of rulings that were never written.
+      const illustrativeNums = new Set<number>()
+      let group: { texts: string[]; endLine: number } | undefined
+      for (const span of spans) {
+        if (group && span.line !== group.endLine + 1) {
+          for (const num of extractDecisionRefs(group.texts.join("\n")).illustrativeNums)
+            illustrativeNums.add(num)
+          group = undefined
+        }
+        group ??= { texts: [], endLine: span.line - 1 }
+        group.texts.push(span.text)
+        group.endLine = span.line + span.text.split("\n").length - 1
+      }
+      if (group) {
+        for (const num of extractDecisionRefs(group.texts.join("\n")).illustrativeNums)
+          illustrativeNums.add(num)
+      }
+
       // One finding per (file, claim): the first occurrence names the line, later ones append
       // theirs to the evidence (capped) — 600 comments citing one deleted decision are one
       // finding with three example lines, not 600 findings.
@@ -493,6 +515,7 @@ export const commentTruthLens: Lens = {
                 subject,
                 why: "The comment cites a ruling the decision record cannot back — a reader looking for the reasoning finds nothing.",
                 action: "Fix the reference, or record the decision it meant to cite.",
+                illustrativeNums,
               },
               counters,
             ).findings,
@@ -570,6 +593,11 @@ export const commentTruthLens: Lens = {
     if (counters.qualifiedRefsSkipped) {
       disclosures.push(
         `${counters.qualifiedRefsSkipped} decision reference(s) in comments name another record (e.g. a fleet-level ledger) — not claims about this repo's decisions; skipped, not flagged.`,
+      )
+    }
+    if (counters.illustrativeRefsSkipped) {
+      disclosures.push(
+        `${counters.illustrativeRefsSkipped} decision id(s) in comments sit in an illustrative run — the same id repeating between punctuation alone, e.g. "(D-001, D-002, D-001)" explaining a shape; an example, not a citation; skipped, not flagged.`,
       )
     }
     if (counters.unresolvableRefs) {

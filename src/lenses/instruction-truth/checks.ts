@@ -107,6 +107,8 @@ export interface ClaimCounters {
   placeholderSkipped: number
   /** Decision references naming another record (a fleet-level ledger) — not this repo's. */
   qualifiedRefsSkipped: number
+  /** Decision ids inside an illustrative run (a repetition between punctuation) — examples. */
+  illustrativeRefsSkipped: number
   /** Decision references with no `## D-NNN` ledger to resolve against. */
   unresolvableRefs: number
   /** Path claims whose every mention sits behind a namespace prefix (`app:`) — another repo's. */
@@ -139,6 +141,7 @@ export function emptyCounters(): ClaimCounters {
     fetchedSkipped: 0,
     placeholderSkipped: 0,
     qualifiedRefsSkipped: 0,
+    illustrativeRefsSkipped: 0,
     unresolvableRefs: 0,
     namespacedSkipped: 0,
     outsideRepoSkipped: 0,
@@ -599,6 +602,12 @@ export interface DecisionRefsOptions {
   subject?: string
   why?: string
   action?: string
+  /**
+   * Decision numbers already known to be illustrative — detected over a WIDER text than the one
+   * checked here (a logical comment joined across wrapped lines). Counted and skipped with the
+   * span-local examples, never accused.
+   */
+  illustrativeNums?: Set<number>
 }
 
 /**
@@ -615,8 +624,9 @@ export function checkDecisionRefs(
   const findings: Finding[] = []
   const examined: ExaminedClaim[] = []
   const subject = opts.subject ?? file.path
-  const { refs, qualifiedSkipped } = extractDecisionRefs(file.text)
+  const { refs, qualifiedSkipped, illustrativeSkipped } = extractDecisionRefs(file.text)
   counters.qualifiedRefsSkipped += qualifiedSkipped
+  counters.illustrativeRefsSkipped += illustrativeSkipped
   if (!refs.size) return { findings, examined }
   if (!ledger.ids) {
     counters.unresolvableRefs += refs.size
@@ -626,6 +636,11 @@ export function checkDecisionRefs(
     return { findings, examined }
   }
   for (const [num, asWritten] of refs) {
+    if (opts.illustrativeNums?.has(num)) {
+      counters.illustrativeRefsSkipped += 1
+      examined.push({ kind: "decision", value: asWritten, exists: null })
+      continue
+    }
     const exists = ledger.ids.has(num)
     examined.push({ kind: "decision", value: asWritten, exists })
     if (exists) continue

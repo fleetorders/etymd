@@ -183,6 +183,36 @@ describe("comment-truth lens", () => {
     expect(deadRef?.checkedAgainst).toEqual(["DECISIONS.md"])
   })
 
+  it("does not flag an illustrative id run in a comment, while a genuine dead citation still fires", async () => {
+    // The real case: a comment explaining a duplicate-order repair cites "(D-001, D-002,
+    // D-001)" — wrapped across two comment lines — as the SHAPE it fixed. The ids are an
+    // example sequence, chosen precisely because the record starts at D-003; a citation never
+    // cites one ruling twice in one breath. The same-line form and the wrapped form must both
+    // read as examples, while D-004 beside them is a real citation of a missing entry.
+    await write("package.json", JSON.stringify({ name: "shape-demo" }))
+    await write(
+      "DECISIONS.md",
+      "# Decisions\n\n## D-001 Keep it small\n\n## D-003 Use the runner\n",
+    )
+    await write(
+      "src/app.ts",
+      [
+        "// A descending DUPLICATE (D-001, D-002,",
+        "// D-001) reported the collision but never the disorder.",
+        "// A same-line example reads the same: (D-009, D-008, D-009).",
+        "// Per D-004 the runner changed.",
+      ].join("\n"),
+    )
+    await gitStage()
+
+    const report = await runComments()
+    const deadRefs = report.findings.filter((f) => f.id.includes("dead-decision-ref"))
+    expect(deadRefs.map((f) => f.claim)).toEqual([
+      "src/app.ts:4 cites D-004 — no such entry exists in DECISIONS.md",
+    ])
+    expect(report.disclosures.some((d) => /illustrative run/.test(d))).toBe(true)
+  })
+
   it("reports nothing for a repo whose comments are all true", async () => {
     await write(
       "package.json",
