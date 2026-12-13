@@ -2461,6 +2461,72 @@ describe.skipIf(!existsSync(CLI))(
       expect(hook).toContain("[ -x ./dist/cli.js ]")
     })
 
+    it("keeps the dev-build arm in the AUDIT resolution in the screener's OWN repo — the push audit runs the checkout's build", async () => {
+      // The audit invocation's flags move with the template (--read-only-root arrived in a pack
+      // no release carried), so resolving the audit tool to `command -v etymd` alone made every
+      // push from this repository die on its own option string — a red pre-push suite standing
+      // for the whole release window. The arm is keyed like the screen's: the manifest name
+      // decides at generation time, and the generic repo's hook never mentions dist/cli.js.
+      await write("package.json", JSON.stringify({ name: "etymd", private: true }, null, 2) + "\n")
+      await write("AGENTS.md", "# AGENTS.md\n")
+      await commitAll("chore: base")
+      await write("scripts/run", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: script")
+
+      await gates()
+      const hook = await prePush()
+      expect(hook).toContain("if [ -x ./dist/cli.js ]; then\n  etymd_bin=$PWD/dist/cli.js")
+
+      // The checkout carries a recording dev build (untracked — dist/ is gitignored in the real
+      // repo) while a PATH stub answers the same name: the audit must run the checkout's build,
+      // never the installed tool the arm exists to supersede.
+      await write(
+        "dist/cli.js",
+        '#!/bin/sh\nprintf \'dev-build %s\\n\' "$1" >> "$ETYMD_RECORD"\nexit 0\n',
+      )
+      await fs.chmod(path.join(dir, "dist", "cli.js"), 0o755)
+      await stub("etymd", '#!/bin/sh\nprintf \'path-stub %s\\n\' "$1" >> "$ETYMD_RECORD"\nexit 0\n')
+      const log = path.join(dir, "audit-tool.log")
+      const { stdout } = await runPrePush(
+        {
+          ...process.env,
+          PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+          ETYMD_RECORD: log,
+        },
+        update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+      )
+      expect(stdout).toContain("the pushed tip")
+      expect(stdout).not.toContain("no dev build at ./dist/cli.js")
+      const body = await fs.readFile(log, "utf8")
+      expect(body).toContain("dev-build audit")
+      expect(body).not.toContain("path-stub audit")
+    })
+
+    it("the screener's OWN repo without a dev build audits on the installed tool and says so", async () => {
+      // The fallback is disclosed with the remedy, because a fallback that silently gates the
+      // push on last release's behaviour is the exact failure the arm exists to end.
+      await write("package.json", JSON.stringify({ name: "etymd", private: true }, null, 2) + "\n")
+      await write("AGENTS.md", "# AGENTS.md\n")
+      await commitAll("chore: base")
+      await write("scripts/run", "#!/bin/sh\necho ok\n")
+      await commitAll("chore: script")
+
+      await gates()
+      await stub("etymd", '#!/bin/sh\nprintf \'path-stub %s\\n\' "$1" >> "$ETYMD_RECORD"\nexit 0\n')
+      const log = path.join(dir, "audit-tool.log")
+      const { stdout } = await runPrePush(
+        {
+          ...process.env,
+          PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+          ETYMD_RECORD: log,
+        },
+        update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+      )
+      expect(stdout).toContain("no dev build at ./dist/cli.js")
+      const body = await fs.readFile(log, "utf8")
+      expect(body).toContain("path-stub audit")
+    })
+
     it("a directory merely NAMED etymd, with no manifest, gets no dev-build arm", async () => {
       // `facts.name` falls back to the directory basename, which is a coincidence, not an identity.
       const named = path.join(dir, "etymd")

@@ -265,6 +265,35 @@ function contentGateResolution(selfBuild: boolean): string {
 }
 
 /**
+ * The audit tool's resolution. Everywhere: `command -v etymd`, captured once at hook scope —
+ * the emitted call site's comment carries the anchoring reasoning.
+ *
+ * In this package's OWN repo — and only there, decided at generation time from the manifest
+ * name, the same keying the content screen's dev-build arm uses — a built CLI at
+ * ./dist/cli.js is preferred. The screen's arm exists because a repo developing the screener
+ * must gate on its unreleased behaviour; the audit's arm exists because the audit INVOCATION
+ * itself moves with the template (`--read-only-root` arrived in a pack that no release
+ * carried yet), so against the last published binary the gate dies on its own option string
+ * and the repo cannot push at all — a red pre-push suite standing for the whole release
+ * window. The dev build is also the more truthful auditor here: it holds the audit semantics
+ * this branch is actually pushing. Falling back to the installed tool is disclosed with the
+ * build remedy, because a fallback that silently gates the push on last release's behaviour
+ * is the exact failure the arm exists to end.
+ */
+function auditToolResolution(selfBuild: boolean): string {
+  if (!selfBuild) return `etymd_bin=$(command -v etymd 2>/dev/null) || etymd_bin=`
+  return `etymd_bin=$(command -v etymd 2>/dev/null) || etymd_bin=
+# The dev-build arm, the same dogfood exception the content screen's resolution carries:
+# this repo develops the auditor, and the audit's own flags move with the template — the
+# last published binary does not know them, so the gate would die on its option string.
+if [ -x ./dist/cli.js ]; then
+  etymd_bin=$PWD/dist/cli.js
+elif [ -n "$etymd_bin" ]; then
+  echo "› etymd audit: no dev build at ./dist/cli.js — auditing with the installed etymd; run npm run build to gate the push on the checkout's own code"
+fi`
+}
+
+/**
  * A screen call that explains itself when the runner turns out not to be a screener.
  *
  * `screen` arrived in etymd 0.11, and the resolution above can also land on whatever a person
@@ -1580,7 +1609,7 @@ export function generatePrePushHook(
 # differently once the cwd is the audited tree, so a tree that ships a self-clearing etymd
 # at its root would audit itself. Whatever command -v names is fixed against the checkout
 # before any cd can change what it resolves to.
-etymd_bin=$(command -v etymd 2>/dev/null) || etymd_bin=
+${auditToolResolution(selfBuild)}
 case $etymd_bin in
   (/*) ;;
   (*) [ -n "$etymd_bin" ] && etymd_bin="$PWD/$etymd_bin" ;;

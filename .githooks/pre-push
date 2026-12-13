@@ -660,6 +660,14 @@ fi
 # at its root would audit itself. Whatever command -v names is fixed against the checkout
 # before any cd can change what it resolves to.
 etymd_bin=$(command -v etymd 2>/dev/null) || etymd_bin=
+# The dev-build arm, the same dogfood exception the content screen's resolution carries:
+# this repo develops the auditor, and the audit's own flags move with the template — the
+# last published binary does not know them, so the gate would die on its option string.
+if [ -x ./dist/cli.js ]; then
+  etymd_bin=$PWD/dist/cli.js
+elif [ -n "$etymd_bin" ]; then
+  echo "› etymd audit: no dev build at ./dist/cli.js — auditing with the installed etymd; run npm run build to gate the push on the checkout's own code"
+fi
 case $etymd_bin in
   (/*) ;;
   (*) [ -n "$etymd_bin" ] && etymd_bin="$PWD/$etymd_bin" ;;
@@ -1000,4 +1008,4 @@ fi
 [ "${manual_run:-0}" -eq 1 ] && echo "› manual run: no refs arrived on stdin — the shellcheck and audit gates checked nothing; this exit 0 carries no verdict"
 
 exit 0
-# etymd:generated pack-v49 65515a13081385e5
+# etymd:generated pack-v50 c074b955cf433a87
