@@ -2880,6 +2880,52 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     expect(log).toContain("audit-linked")
   })
 
+  it("PINNED: a tip whose dependency inputs differ from the checkout's audits without its node_modules, skip disclosed", async () => {
+    // The unconditional link let a tip whose lockfile differs from the checkout's have its
+    // command claims answered by an install its commit never declared — the release-branch
+    // shape: an install refreshed ahead of the pushed commit. The link is input-matched
+    // now: the tip's manifest and
+    // lockfile, as raw blobs, must equal the pushing checkout's bytes. Here the checkout's
+    // lockfile is edited past the tip's committed one, so the very mismatch the guard
+    // exists to catch withholds the install the test's twin above sees linked.
+    await baseRepo()
+    await write("package-lock.json", '{"lockfileVersion":3,"packages":{}}\n')
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script and lockfile")
+    await gates()
+    // The checkout HAS the live install the link would graft...
+    await fs.mkdir(path.join(dir, "node_modules", ".bin"), { recursive: true })
+    // ...and its lockfile moves past the tip's: the working tree is edited, the tip keeps
+    // the committed bytes — the shape of an install refreshed ahead of the commit.
+    await write("package-lock.json", '{"lockfileVersion":3,"packages":{},"moved":"past the tip"}\n')
+    const log = path.join(dir, "audit-nm.log")
+    await stub(
+      "etymd",
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then printf "version: 0.0.0-stub\\n"; exit 0; fi',
+        'printf \'%s\\n\' "$1" >> "$ETYMD_RECORD"',
+        '[ "$1" = "audit" ] && [ -e node_modules/.bin ] && printf "audit-linked\\n" >> "$ETYMD_RECORD"',
+        "exit 0",
+      ].join("\n") + "\n",
+    )
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+      ETYMD_RECORD: log,
+    }
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    expect(stdout).toContain("the pushed tip")
+    expect(stdout).toContain("package-lock.json differs between the tip and this checkout")
+    expect(stdout).toContain("unverifiable, skipped")
+    const body = await fs.readFile(log, "utf8")
+    expect(body).toContain("audit")
+    expect(body).not.toContain("audit-linked")
+  })
+
   it("PINNED: a tree-planted etymd cannot be its own auditor — the tool is resolved outside the audited tree", async () => {
     // The audit runs with the materialised tree as its cwd, and the tool used to be invoked
     // by name from there: with a relative component on PATH, the pushed tree's own root
@@ -3794,15 +3840,17 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     // The block comment used to argue only the link's benefit (without it, every
     // unresolvable command claim degrades to "unverifiable, skipped") and stay silent on
     // the cost: claims resolve against TODAY'S install, so a tip whose dependencies differ
-    // can verify against binaries its commit never had. Both sides are now named, with the
-    // reason the cost is accepted — it is rare and self-corrects at the next install,
-    // while skipping the link would shrink the audit's command coverage on every push.
+    // can verify against binaries its commit never had. The trade is no longer accepted —
+    // the reuse is input-matched, and the comment must keep naming both sides: the benefit
+    // AND the match condition with its disclosed fallback, so a reader can see what the
+    // link costs and when it is withheld.
     await baseRepo()
     await gates()
     const hook = await prePush()
     expect(hook).toContain("TODAY'S install")
-    expect(hook).toContain("self-corrects at the next install")
-    expect(hook).toContain("coverage on every push")
+    expect(hook).toContain("input-matched, never")
+    expect(hook).toContain("byte-identical")
+    expect(hook).toContain("wrong install anyway")
   })
 
   it("PINNED: a committed node_modules path stays the commit's — no nested graft of the checkout's live tree", async () => {
