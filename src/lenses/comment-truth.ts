@@ -381,23 +381,28 @@ export const commentTruthLens: Lens = {
       // uses for a wrapped sentence. The decision-ref check reads each span with its whole
       // logical comment's illustrative ids, so the wrapped (D-001, D-002, D-001) shape — a
       // run split across two comment lines — reads as one example sequence, not two dead
-      // citations of rulings that were never written.
-      const illustrativeNums = new Set<number>()
+      // citations of rulings that were never written. The sets are PER logical comment: a
+      // pooled file-wide set let an example run several comments away silence a genuine
+      // dead citation of the same number — the citation is dead exactly where the record
+      // has no such entry, whatever an unrelated example illustrated.
+      const illustrativeByGroup: Set<number>[] = []
+      const spanGroup: number[] = []
       let group: { texts: string[]; endLine: number } | undefined
+      const flushGroup = () => {
+        if (!group) return
+        illustrativeByGroup.push(
+          new Set(extractDecisionRefs(group.texts.join("\n")).illustrativeNums),
+        )
+        group = undefined
+      }
       for (const span of spans) {
-        if (group && span.line !== group.endLine + 1) {
-          for (const num of extractDecisionRefs(group.texts.join("\n")).illustrativeNums)
-            illustrativeNums.add(num)
-          group = undefined
-        }
+        if (group && span.line !== group.endLine + 1) flushGroup()
         group ??= { texts: [], endLine: span.line - 1 }
         group.texts.push(span.text)
         group.endLine = span.line + span.text.split("\n").length - 1
+        spanGroup.push(illustrativeByGroup.length)
       }
-      if (group) {
-        for (const num of extractDecisionRefs(group.texts.join("\n")).illustrativeNums)
-          illustrativeNums.add(num)
-      }
+      flushGroup()
 
       // One finding per (file, claim): the first occurrence names the line, later ones append
       // theirs to the evidence (capped) — 600 comments citing one deleted decision are one
@@ -515,7 +520,7 @@ export const commentTruthLens: Lens = {
                 subject,
                 why: "The comment cites a ruling the decision record cannot back — a reader looking for the reasoning finds nothing.",
                 action: "Fix the reference, or record the decision it meant to cite.",
-                illustrativeNums,
+                illustrativeNums: illustrativeByGroup[spanGroup[i] ?? 0] ?? new Set<number>(),
               },
               counters,
             ).findings,

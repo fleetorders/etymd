@@ -213,6 +213,31 @@ describe("comment-truth lens", () => {
     expect(report.disclosures.some((d) => /illustrative run/.test(d))).toBe(true)
   })
 
+  it("PINNED: an illustrative run silences only its own comment — a genuine dead citation elsewhere still fires", async () => {
+    // The failure being fixed: illustrative ids were pooled across the whole file, so an
+    // example sequence in one comment silenced a REAL citation of the same number in
+    // another — the dead reference vanished from the report though nobody touched it, and
+    // the ledger read it as fixed. The sets are per logical comment now.
+    await write("package.json", JSON.stringify({ name: "shape-demo" }))
+    await write("DECISIONS.md", "# Decisions\n\n## D-001 Keep it small\n")
+    await write(
+      "src/app.ts",
+      [
+        "// The wrapped example shape we repaired: (D-002, D-003,",
+        "// D-002) never cites a ruling twice in one breath.",
+        "",
+        "// Per D-002 the runner changed.",
+      ].join("\n"),
+    )
+    await gitStage()
+
+    const report = await runComments()
+    const deadRefs = report.findings.filter((f) => f.id.includes("dead-decision-ref"))
+    expect(deadRefs.map((f) => f.claim)).toEqual([
+      "src/app.ts:4 cites D-002 — no such entry exists in DECISIONS.md",
+    ])
+  })
+
   it("reports nothing for a repo whose comments are all true", async () => {
     await write(
       "package.json",

@@ -479,7 +479,8 @@ export function extractDecisionRefs(text: string): DecisionRefs {
         (matches[i + 1] as RegExpMatchArray).index ?? 0,
       )
       // A `*` also separates: the continuation prefix of a block-comment line is punctuation
-      // to the run, not prose — "(D-001, D-002,\n * D-001)" is still one example sequence.
+      // to the run, not prose — "(D-001, D-002, D-001)" is still one example sequence when
+      // the wrap puts a star between its parts.
       if (!/^[\s,;()|/[\]&*]*$/.test(gap)) break
       i += 1
       run.push(matches[i] as RegExpMatchArray)
