@@ -72,11 +72,22 @@ async function applyMechanicalFixes(
       )
       continue
     }
-    let text: string
+    let bytes: Buffer
     try {
-      text = await fs.readFile(absReal, "utf8")
+      bytes = await fs.readFile(absReal)
     } catch {
       notes.push(`  ? ${file} could not be read — left alone`)
+      continue
+    }
+    let text: string
+    try {
+      // Strict decode: Node's "utf8" read is LOSSY — invalid bytes become U+FFFD, the sort
+      // writes those replacement characters back over them, and the changed-while-fixing
+      // check below compares two equally-lossy decodes and blesses the corruption. A record
+      // that is not UTF-8 needs a human, not a reorder that mangles it.
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+    } catch {
+      notes.push(`  ? ${file} is not valid UTF-8 — left alone`)
       continue
     }
     const res = normaliseDecisionOrder(text)

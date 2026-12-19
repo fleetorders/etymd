@@ -131,16 +131,24 @@ function hasField(block: string, name: string): boolean {
  * fence-looking line closed a four-backtick fence on three backticks (the example inside
  * leaked out as headings) and never knew tilde fences at all. An unclosed fence fences the
  * rest of the file, so drift there reads as "no more headings" — never as phantom ones.
+ * Headings carry Markdown's own indentation tolerance (up to three leading spaces): a
+ * two-space `## Appendix` IS a section to a Markdown renderer, and a scanner that ignored
+ * it let a reorder drag the appendix inside the entry it followed.
  */
-function headingsOutsideFences(text: string): RegExpMatchArray[] {
+function scanHeadingsAndFences(text: string): {
+  headings: RegExpMatchArray[]
+  /** Offset of the opener of a fence never closed, or null when every fence closed. */
+  unterminated: number | null
+} {
   const out: RegExpMatchArray[] = []
-  let fence: { char: string; len: number } | null = null
+  let fence: { char: string; len: number; offset: number } | null = null
+  let unterminated: number | null = null
   for (const line of text.matchAll(/^.*$/gm)) {
     const m = /^ {0,3}(`{3,}|~{3,})/.exec(line[0])
     if (m) {
       const chars = m[1] as string
       if (fence === null) {
-        fence = { char: chars[0] as string, len: chars.length }
+        fence = { char: chars[0] as string, len: chars.length, offset: line.index ?? 0 }
       } else if (
         // A closer must be the same character, at least as long as the opener, and carry no
         // info string — a ```sh line inside an open four-backtick fence is content, not a close.
@@ -150,9 +158,14 @@ function headingsOutsideFences(text: string): RegExpMatchArray[] {
       ) {
         fence = null
       }
-    } else if (!fence && line[0].startsWith("## ")) out.push(line as RegExpMatchArray)
+    } else if (!fence && /^ {0,3}## /.test(line[0])) out.push(line as RegExpMatchArray)
   }
-  return out
+  if (fence !== null) unterminated = fence.offset
+  return { headings: out, unterminated }
+}
+
+function headingsOutsideFences(text: string): RegExpMatchArray[] {
+  return scanHeadingsAndFences(text).headings
 }
 
 /** Shared with instruction-truth, which resolves state-doc decision references against these ids. */
@@ -161,7 +174,7 @@ export function parseDecisionEntries(text: string): DecisionEntry[] {
   const entries: DecisionEntry[] = []
   for (let i = 0; i < headings.length; i++) {
     const h = headings[i] as RegExpMatchArray
-    const m = /^## (D-(\d+))\b/.exec(h[0])
+    const m = /^ {0,3}## (D-(\d+))\b/.exec(h[0])
     if (!m) continue
     const offset = h.index ?? 0
     const start = offset + h[0].length
@@ -199,11 +212,11 @@ export type DecisionOrderResult =
  * repair than ordering them, and `--fix` must never make it implicitly.
  */
 export function normaliseDecisionOrder(text: string): DecisionOrderResult {
-  const headings = headingsOutsideFences(text)
+  const { headings, unterminated } = scanHeadingsAndFences(text)
   const sections: { start: number; end: number; id?: string; num?: number }[] = []
   for (let i = 0; i < headings.length; i++) {
     const h = headings[i] as RegExpMatchArray
-    const m = /^## (D-(\d+))\b/.exec(h[0])
+    const m = /^ {0,3}## (D-(\d+))\b/.exec(h[0])
     sections.push({
       start: h.index ?? 0,
       end:
@@ -249,6 +262,21 @@ export function normaliseDecisionOrder(text: string): DecisionOrderResult {
     .filter((s) => sections[s.i]?.id !== undefined)
   const sorted = [...order].sort((a, b) => a.num - b.num) // Array.sort is stable: duplicates keep file order
   if (order.every((s, idx) => s.i === sorted[idx]?.i)) return { kind: "clean" }
+  // A fence left open sits in the LAST section the scanner shows (it hides every heading
+  // after its opener). While that section stays last, the open end faces only the file's
+  // end; moved earlier, it fences off the headings that land after it — a "repair" that
+  // reports success and leaves the file parsing as fewer decisions than before. Refuse
+  // unless the entry holding the unclosed fence keeps the final position.
+  if (unterminated !== null) {
+    const holder = sections.findIndex((s) => unterminated >= s.start && unterminated < s.end)
+    const staysLast = holder !== -1 && sorted.length > 0 && sorted[sorted.length - 1]?.i === holder
+    if (holder !== -1 && sections[holder]?.id !== undefined && !staysLast) {
+      return {
+        kind: "refused",
+        reason: `the entry ${sections[holder]?.id} ends inside an unterminated code fence — moved earlier, the open fence would hide the entries after it; close the fence by hand`,
+      }
+    }
+  }
   const prelude = text.slice(0, sections[firstD]?.start)
   // Rebuilt in final order — the sorted D-sections, then the trailing sections — with one
   // newline-separator rule: a file whose LAST block has no final newline merges into the

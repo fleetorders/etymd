@@ -601,12 +601,85 @@ describe("state-freshness — id order and audit --fix", () => {
     expect(await fs.readFile(path.join(dir, "DECISIONS.md"), "utf8")).toBe(text)
   })
 
+  it("PINNED: a decisions file that is not UTF-8 is refused whole, never reordered through lossy decoding", async () => {
+    // The failure being fixed: the fixer's read decoded invalid bytes as U+FFFD, the sort
+    // wrote those replacement characters back over the original, and the
+    // changed-while-fixing check compared two equally-lossy decodes and blessed the
+    // corruption. A record that is not UTF-8 needs a human, not a reorder that mangles it.
+    await gitAt(null, ["init", "-q"])
+    const raw = Buffer.concat([
+      Buffer.from(`# Decisions\n\n${block(501, "one")}`, "utf8"),
+      Buffer.from([0xff]),
+      Buffer.from(` tail\n\n${block(500, "two")}`, "utf8"),
+    ])
+    await fs.writeFile(path.join(dir, "DECISIONS.md"), raw)
+    await commitAll("decisions", "2026-11-01T10:00:00Z")
+
+    await runAuditCommand({ cwd: dir, fix: true })
+    // Refused whole: every byte, the invalid one included, is exactly where it was.
+    expect(await fs.readFile(path.join(dir, "DECISIONS.md"))).toEqual(raw)
+  })
+
   it("refuses a file whose D-entries have a non-decision ## section between them", async () => {
     const text = `# Decisions\n\n${block(4, "four")}\n## Appendix\n\nnotes\n\n${block(5, "five")}`
     expect(normaliseDecisionOrder(text)).toEqual({
       kind: "refused",
       reason: expect.stringContaining("## Appendix"),
     })
+  })
+
+  it("PINNED: an indented ## section between entries is a section — a reorder may not drag it", async () => {
+    // The failure being fixed: Markdown permits up to three spaces before a heading, and
+    // the scanner required column zero — a two-space appendix counted as body text of the
+    // entry above it, so the reorder moved it silently inside whichever block it sat.
+    const text = `# Decisions\n\n${block(4, "four")}\n  ## Appendix\n\nnotes\n\n${block(5, "five")}`
+    expect(normaliseDecisionOrder(text)).toEqual({
+      kind: "refused",
+      reason: expect.stringContaining("## Appendix"),
+    })
+  })
+
+  it("an indented ## D-NNN heading is an entry like any other", async () => {
+    // The same tolerance, entry side: a renderer shows a two-space `## D-001` as a
+    // heading, so the normaliser orders it rather than leaving it inside the block above.
+    const text =
+      "# Decisions\n\n## D-002 second\n\nbody of two\n\n  ## D-001 first\n\nbody of one\n"
+    const res = normaliseDecisionOrder(text)
+    expect(res.kind).toBe("fixed")
+    if (res.kind !== "fixed") return
+    expect(res.text).toBe(
+      "# Decisions\n\n  ## D-001 first\n\nbody of one\n## D-002 second\n\nbody of two\n\n",
+    )
+  })
+
+  it("PINNED: an entry ending inside an unterminated fence may not move off the last position", async () => {
+    // The failure being fixed: an unclosed code fence hides only what sits AFTER it, so it
+    // is harmless while its entry is the file's last — and the out-of-order final entry is
+    // exactly the one the fixer moves. Reordered, the open fence swallowed the headings
+    // placed after it: the fixer reported success and the record parsed as one decision
+    // where it had parsed as two.
+    const text =
+      "# Decisions\n\n" +
+      block(501, "one") +
+      block(500, "two, open fence below") +
+      "```sh\nunclosed\n"
+    const res = normaliseDecisionOrder(text)
+    expect(res).toEqual({
+      kind: "refused",
+      reason: expect.stringContaining("unterminated code fence"),
+    })
+    // The safe side of the same rule: the fence holder has the HIGHEST id, keeps the last
+    // position under reordering, and the entries before it still order freely.
+    const safe =
+      "# Decisions\n\n" +
+      block(501, "one") +
+      block(500, "two") +
+      block(502, "three, open fence below") +
+      "```sh\nunclosed\n"
+    const fixed = normaliseDecisionOrder(safe)
+    expect(fixed.kind).toBe("fixed")
+    if (fixed.kind !== "fixed") return
+    expect(parseDecisionEntries(fixed.text).map((e) => e.id)).toEqual(["D-500", "D-501", "D-502"])
   })
 
   it("leaves trailing non-decision sections last and still orders the entries", async () => {
