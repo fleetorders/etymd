@@ -277,6 +277,11 @@ export const instructionTruthLens: Lens = {
         `${counters.qualifiedRefsSkipped} decision reference(s) name another record (e.g. a fleet-level ledger) — not claims about this repo's decisions; skipped, not flagged.`,
       )
     }
+    if (counters.illustrativeRefsSkipped) {
+      disclosures.push(
+        `${counters.illustrativeRefsSkipped} decision id(s) sit in an illustrative run — the same id repeating between punctuation alone, e.g. "(D-001, D-002, D-001)" explaining a shape; an example, not a citation; skipped, not flagged.`,
+      )
+    }
     if (counters.unresolvableRefs) {
       disclosures.push(
         `${counters.unresolvableRefs} decision reference(s) could not be resolved — no decisions file with \`## D-NNN\` entries; skipped, not flagged.`,

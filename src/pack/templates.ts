@@ -265,6 +265,35 @@ function contentGateResolution(selfBuild: boolean): string {
 }
 
 /**
+ * The audit tool's resolution. Everywhere: `command -v etymd`, captured once at hook scope —
+ * the emitted call site's comment carries the anchoring reasoning.
+ *
+ * In this package's OWN repo — and only there, decided at generation time from the manifest
+ * name, the same keying the content screen's dev-build arm uses — a built CLI at
+ * ./dist/cli.js is preferred. The screen's arm exists because a repo developing the screener
+ * must gate on its unreleased behaviour; the audit's arm exists because the audit INVOCATION
+ * itself moves with the template (`--read-only-root` arrived in a pack that no release
+ * carried yet), so against the last published binary the gate dies on its own option string
+ * and the repo cannot push at all — a red pre-push suite standing for the whole release
+ * window. The dev build is also the more truthful auditor here: it holds the audit semantics
+ * this branch is actually pushing. Falling back to the installed tool is disclosed with the
+ * build remedy, because a fallback that silently gates the push on last release's behaviour
+ * is the exact failure the arm exists to end.
+ */
+function auditToolResolution(selfBuild: boolean): string {
+  if (!selfBuild) return `etymd_bin=$(command -v etymd 2>/dev/null) || etymd_bin=`
+  return `etymd_bin=$(command -v etymd 2>/dev/null) || etymd_bin=
+# The dev-build arm, the same dogfood exception the content screen's resolution carries:
+# this repo develops the auditor, and the audit's own flags move with the template — the
+# last published binary does not know them, so the gate would die on its option string.
+if [ -x ./dist/cli.js ]; then
+  etymd_bin=$PWD/dist/cli.js
+elif [ -n "$etymd_bin" ]; then
+  echo "› etymd audit: no dev build at ./dist/cli.js — auditing with the installed etymd; run npm run build to gate the push on the checkout's own code"
+fi`
+}
+
+/**
  * A screen call that explains itself when the runner turns out not to be a screener.
  *
  * `screen` arrived in etymd 0.11, and the resolution above can also land on whatever a person
@@ -303,17 +332,42 @@ function contentScreenCall(opts: {
  * that passes shows its stderr to nobody in a GUI client — so a typo in the one variable set
  * to TIGHTEN the gate turned it off unseen. The door refuses from pack 28: the variable was set
  * on purpose, the line names the path and the two ways out, and an unset override stays the
- * silent no-op it always was.
+ * silent no-op it always was. The way out names any screen-capable checker, not etymd alone:
+ * the override exists precisely so a person can point it at a checker of their own.
  */
 function gateDoor(hook: string, envVar: string, what: string, inner: string): string {
   return [
     `if [ -x "$GATE" ]; then`,
     inner,
     `elif [ -n "\${${envVar}:-}" ]; then`,
-    `  echo "${hook}: ${envVar} is set but not usable: $GATE — point it at an executable etymd, or unset it (${what} refused)" >&2`,
+    `  echo "${unusableOverride(hook, envVar)} (${what} refused)" >&2`,
     `  exit 1`,
     `fi`,
   ].join("\n")
+}
+
+function unusableOverride(hook: string, envVar: string): string {
+  return `${hook}: ${envVar} is set but not usable: $GATE — point it at an executable checker that understands 'screen', or unset it`
+}
+
+/**
+ * pre-push's content screen is advisory — its findings never block — yet the set-but-unusable
+ * override still refuses (pack 28, above). The two must not share wording: "advisory screen
+ * refused" under a comment promising the screen never blocks read as the hook contradicting
+ * itself. So the refusal names itself a configuration error, and it runs FIRST, before the
+ * local guard, the package steps, the shell gate and the materialised audit: the override's
+ * usability is known before any of them start, and a typo should cost seconds, not the whole
+ * push. The screen at the end then only opens or stays a silent no-op.
+ */
+function prePushContentGatePreflight(selfBuild: boolean): string {
+  return `# The content screen at the end of this hook is advisory — its findings never block the push —
+# but an override set to something unusable is a configuration error, and that refuses. Checked
+# here, before every long step, so a typo costs seconds rather than the whole push.
+${contentGateResolution(selfBuild)}
+if [ ! -x "$GATE" ] && [ -n "\${CONTENT_GATE:-}" ]; then
+  echo "${unusableOverride("pre-push", "CONTENT_GATE")} (a configuration error refuses the push; the advisory screen's own findings never do)" >&2
+  exit 1
+fi`
 }
 
 /**
@@ -332,8 +386,66 @@ function gateDoor(hook: string, envVar: string, what: string, inner: string): st
  *
  * Delete the companion and its checks stop running — which is what deleting a file means. Etymd
  * does not police a file it does not own.
+ *
+ * What the pack DOES police is the one damage a repo-owned guard can do to the repository
+ * itself: a guard whose tests build fixture repositories can hand git's exported names to a
+ * child git, which then ignores its own cwd and re-initialises or rewrites the REAL repo —
+ * a linked worktree's gitdir does not end in /.git, so git guesses the clone bare, writes
+ * core.bare=true into the shared config, and every checkout of the clone refuses every
+ * command until it is repaired by hand. So every seam call is wrapped in a tripwire (below)
+ * and, where the hook's own steps allow it, runs scrubbed.
  */
-function localHookCall(hook: string, feedRefs = false): string {
+function seamTripwireRecord(): string {
+  return `  # Tripwire, first half: the repository's identity — core.bare, HEAD, the common config's
+  # bytes — recorded before the guard runs. A repo-owned guard may CHECK anything; changing the
+  # repository itself is the one damage this hook must not let through silently, whatever the
+  # cause. The reads run with the hook's own environment, deliberately unscrubbed: they must
+  # see THIS repository even when the hook's cwd reaches it only through GIT_DIR, and they
+  # anchor the config absolutely — a guard cannot move the hook's cwd, but the record must not
+  # depend on where later reads resolve from.
+  trip_cfg="$(git rev-parse --git-common-dir 2>/dev/null)/config"
+  case $trip_cfg in
+    (/*) ;;
+    (*) trip_cfg="$PWD/$trip_cfg" ;;
+  esac
+  trip_bare=$(git config --file "$trip_cfg" core.bare 2>/dev/null || true)
+  trip_head=$(git rev-parse HEAD 2>/dev/null || true)
+  trip_hash=$(git hash-object "$trip_cfg" 2>/dev/null || true)`
+}
+
+/** The tripwire's compare half. Emitted after the seam call; names the change and its remedy
+ *  on refusal. Split from the record because the call between them differs per hook. */
+function seamTripwireCompare(hook: string): string {
+  return `  # Tripwire, second half: re-read the identity and compare. The guard's own checks may all
+  # have passed — a repository rewritten by its own gate is still damage, and a green exit
+  # over it would be the hook certifying the wound. The refusal names what changed and how to
+  # restore it. --file, rev-parse and reflog keep working where plain git commands refuse
+  # (once core.bare reads true, even git status declines), so the remedies are given in the
+  # --file form that still runs.
+  trip_bare_after=$(git config --file "$trip_cfg" core.bare 2>/dev/null || true)
+  trip_head_after=$(git rev-parse HEAD 2>/dev/null || true)
+  trip_hash_after=$(git hash-object "$trip_cfg" 2>/dev/null || true)
+  if [ "$trip_bare" != "$trip_bare_after" ] || [ "$trip_head" != "$trip_head_after" ] || [ "$trip_hash" != "$trip_hash_after" ]; then
+    echo "✗ etymd: the repo-owned guard .githooks/${hook}.local changed the repository itself — a guard may check the repo, never rewrite it; refusing" >&2
+    if [ "$trip_bare" != "$trip_bare_after" ]; then
+      echo "  core.bare: '\${trip_bare:-<unset>}' → '\${trip_bare_after:-<unset>}'" >&2
+      if [ -n "$trip_bare" ]; then
+        echo "  restore: git config --file \\"$trip_cfg\\" core.bare $trip_bare" >&2
+      else
+        echo "  restore: git config --file \\"$trip_cfg\\" --unset core.bare" >&2
+      fi
+    fi
+    if [ "$trip_head" != "$trip_head_after" ]; then
+      echo "  HEAD moved: \${trip_head:-<unborn>} → \${trip_head_after:-<unborn>}; git reflog holds the history and git reset --hard <sha> restores (after core.bare, if both moved)" >&2
+    fi
+    if [ "$trip_hash" != "$trip_hash_after" ]; then
+      echo "  the repository config \\"$trip_cfg\\" changed (hash $trip_hash → $trip_hash_after); review it with git config --file \\"$trip_cfg\\" --list" >&2
+    fi
+    exit 1
+  fi`
+}
+
+function localHookCall(hook: string, feedRefs = false, scrubbed = false): string {
   // pre-push alone receives the pushed refs on stdin, and the shell gate below reads them too —
   // whichever consumed stdin directly would starve the other, so they are captured once and fed
   // to each.
@@ -343,26 +455,58 @@ function localHookCall(hook: string, feedRefs = false): string {
 # they are captured here and fed to each. stdin is read only when it is NOT a terminal: git
 # always pipes the refs, but a hand run of this hook from a terminal would leave the read
 # waiting on a keyboard that never sends EOF — a long silent hang. A terminal run reads no
-# refs and says so; the steps below then report nothing to check.
+# refs and says so; the steps below then report nothing to check. A read that FAILS (a
+# directory fd, a broken pipe) refuses the push: empty refs from a failed read are
+# indistinguishable from empty refs by content, and gating green over bytes never read is
+# the one thing this hook must not do.
 if [ -t 0 ]; then
   refs=""
+  manual_run=1
   echo "› no pushed refs — terminal stdin (a manual run?); git feeds the refs only on a real push"
 else
-  refs=$(cat)
+  refs=$(cat) || {
+    echo "etymd: could not read the pushed refs from stdin — refusing the push rather than gating over nothing" >&2
+    exit 1
+  }
 fi
 `
     : ""
+  // The seam's environment contract, said to the guard's author where they will read it.
+  const advice = scrubbed
+    ? `# The call runs scrubbed of git's exported GIT_* names (run_gate, above): git exports them
+# to every hook, a child git inheriting them ignores its cwd, and a guard whose tests build
+# fixture repositories would operate on the REAL repository — the scrub is the hook's, so a
+# push-side guard needs none of its own. A guard that genuinely means this repository finds it
+# again from the working directory: this hook's cwd is the work tree's top.`
+    : `# The call is deliberately NOT scrubbed: git points this hook at the temporary index of
+# \`git commit --only\` / \`-o\` / \`-a\` through GIT_INDEX_FILE, and a guard's staged-file reads NEED
+# that name — a blanket scrub here would read the wrong index. A guard whose tests build
+# fixture repositories scrubs per child instead, wrapping that one command in git's own list of
+# the repo-local names it exports:
+#   ( for v in $(git rev-parse --local-env-vars); do unset "$v"; done; <your command> )`
+  // How the guard is invoked. A push-side seam runs scrubbed of git's exported names; the
+  // commit-time seams must not (below).
+  const invoke = scrubbed ? `run_gate "$LOCAL" "$@"` : `"$LOCAL" "$@"`
   const call = feedRefs
-    ? `printf '%s\\n' "$refs" | "$LOCAL" "$@" || exit 1`
-    : `"$LOCAL" "$@" || exit 1`
+    ? `  # The guard reads the same stdin protocol git uses — one record per line, never a
+  # blank one. A manual or empty push hands it a true empty stream from /dev/null, not the
+  # single blank line feeding an empty string would emit: a strictly-parsing guard must not
+  # see one malformed record where git itself sends zero, and a stdin-reading guard must hit
+  # EOF at once instead of the keyboard the capture above exists to avoid.
+  if [ -n "$refs" ]; then
+    printf '%s\\n' "$refs" | ${invoke} || exit 1
+  else
+    ${invoke} </dev/null || exit 1
+  fi`
+    : `  ${invoke} || exit 1`
   return `# Repo-owned checks. This file is generated and will be overwritten; \`.githooks/${hook}.local\`
 # is yours — etymd never reads, writes, or regenerates it. Put project-specific guards there.
-# A guard running tests that build fixture repositories should scrub git's exported GIT_* names
-# first — a child git inherits them and ignores its cwd, so the suite would hit the real repo:
-#   env $(env | grep -o '^GIT_[A-Za-z0-9_]*' | sed 's/^/-u /') <your command>
+${advice}
 LOCAL="$(dirname "$0")/${hook}.local"
 ${refsCapture}if [ -x "$LOCAL" ]; then
-  ${call}
+${seamTripwireRecord()}
+${call}
+${seamTripwireCompare(hook)}
 fi`
 }
 
@@ -492,21 +636,37 @@ exit 0
  * push gate looks unreachable rather than uninstalled (observed in review). Markdown, stamped
  * like the hooks so regeneration treats it as pack-owned; a hand-written README is kept like
  * any other unstamped file.
+ *
+ * The blank line before the stamp is load-bearing: prettier's markdown formatter separates a
+ * trailing block-level HTML comment from the paragraph above it, so a consumer running
+ * `prettier --check .` over a fresh install fails on this file without it — and "fixing" the
+ * format by hand breaks the stamp's digest, which reclassifies the file as hand-edited and
+ * silently freezes it out of every later regeneration. The file is emitted in the one shape
+ * the formatter and the stamp agree on, whichever side of the formatter's blank-line
+ * behavior a consumer runs.
  */
 export function generateHooksReadme(): string {
   return stampGenerated(
     `# How git reaches these hooks
 
-Everything in this directory except this file and the \`*.local\` guards is etymd's generated
-gate pack (see the \`etymd:generated\` stamps at the end of each file). \`etymd gates\` installs
-the pack and points git at it by setting \`core.hooksPath\` to \`.githooks\` — that setting is
-machine-local, which is why git runs these hooks in this checkout and not in a plain clone;
-there they sit inert until \`etymd gates\` runs again or you set \`core.hooksPath\` by hand. Of
-the checks inside, only the \`screen\` calls need etymd — the shell correctness and audit
-checks in \`pre-push\` need nothing but their tools being on PATH. A later \`etymd gates\` run
-overwrites the generated hooks (it asks before clobbering hand-edited ones), so fixes to them
-belong upstream in etymd's pack; your own guards go in \`pre-push.local\`, \`pre-commit.local\`
-or \`commit-msg.local\`, which etymd never reads, writes or regenerates.
+Everything in this directory except the \`*.local\` guards is etymd's generated gate pack,
+this README included (see the \`etymd:generated\` stamps at the end of each file). \`etymd gates\`
+installs the pack and points git at it by setting \`core.hooksPath\` to \`.githooks\` — that
+setting is machine-local, which is why git runs these hooks in this checkout and not in a plain
+clone; there they sit inert until \`etymd gates\` runs again or you set \`core.hooksPath\` by
+hand. Of the checks inside, the shell correctness pass in \`pre-push\` needs \`shellcheck\` on
+PATH (absent, it skips with a line naming the install); the truth audit needs etymd itself
+(absent, it skips with a line too — a push from a machine without etymd is screened but not
+truth-audited); the \`screen\` calls need the checker your \`CONTENT_GATE\` and
+\`COMMIT_MSG_GATE\` point at. Where no checker is
+installed (\`CONTENT_GATE\` and \`COMMIT_MSG_GATE\` unset, no etymd on PATH) the screens are
+silent no-ops by design and the commit passes; only an override that is set but does not point
+at an executable checker is loud, and it refuses. A later \`etymd gates\` run overwrites the
+generated files (it asks before clobbering hand-edited ones, and a hand-edited file it keeps
+stops receiving fixes), so fixes to any of them, this one included, belong upstream in etymd's
+pack; your own guards go in \`pre-push.local\`, \`pre-commit.local\` or \`commit-msg.local\`,
+which etymd never reads, writes or regenerates.
+
 `,
     "md",
   )
@@ -583,6 +743,14 @@ case \${1-} in
     for record do
       meta=\${record%%"$tab"*}
       file=\${record#*"$tab"}
+      # A record path must stay inside the tree before anything consumes it: git's own
+      # writers refuse a tree entry whose name carries .., but a hand-forged or corrupted
+      # object reaches ls-tree verbatim, and an escaping name writes outside the tree.
+      case $file in
+        (""|/*|.|..|./*|../*|*/..|*/../*|*/.|*/./*)
+          echo "etymd: tracked path does not stay inside the checked tree: $file" >&2
+          exit 1 ;;
+      esac
       case $file in
         (.shellcheckrc|*/.shellcheckrc) ;;
         (*) continue ;;
@@ -622,6 +790,13 @@ case \${1-} in
     for record do
       meta=\${record%%"$tab"*}
       file=\${record#*"$tab"}
+      # The same staying-inside guard as --config: the path is consumed below (mkdir, the
+      # blob write) before any later filter can be trusted to neutralise it.
+      case $file in
+        (""|/*|.|..|./*|../*|*/..|*/../*|*/.|*/./*)
+          echo "etymd: tracked path does not stay inside the checked tree: $file" >&2
+          exit 1 ;;
+      esac
       case \${meta%% *} in
         (100644|100755) ;;
         (*) continue ;;
@@ -653,6 +828,13 @@ sha=$4
 shift 4
 for entry do
   file=\${entry#"$sha":}
+  # The path is consumed below (the blob read, the mv into the tree): the same
+  # staying-inside guard as the other arms, checked before any byte moves.
+  case $file in
+    (""|/*|.|..|./*|../*|*/..|*/../*|*/.|*/./*)
+      echo "etymd: tracked path does not stay inside the checked tree: $file" >&2
+      exit 1 ;;
+  esac
   # 4096 bytes bound the classifying read — a binary with no newline would otherwise be copied
   # whole into the next step. The second head restores line-1-only semantics, so a shebang
   # embedded on a LATER line of a document cannot match the patterns below.
@@ -661,13 +843,53 @@ for entry do
     exit 1
   }
   head -n 1 "$work/head-bytes" > "$work/first-line" || exit 1
-  # Trailing whitespace after the interpreter name is still the interpreter: a tab before a
-  # flag (sh<TAB>-e) or a first line committed with a carriage return must classify, or the
-  # script leaves every bucket — unchecked, unexcluded, undisclosed.
-  st=0
-  grep -qE "^#!.*[/ ](ba|da)?sh([[:space:]].*)?$" "$work/first-line" || st=$?
-  case $st in
-    (0)
+  # The interpreter is read ONCE, as a name: the first word after #! with its directory
+  # stripped, or — where that word is env — the first word after env's own options and NAME=value
+  # settings (env -S bash -e is bash), or — where it is busybox — the applet it runs. One name,
+  # one case below, so a versioned or suffixed build (bash5, zsh-5.9) lands in its family
+  # instead of slipping past three near-duplicate patterns. Spaces, tabs and a trailing carriage
+  # return all separate words: a tab before a flag (sh<TAB>-e) or a first line committed with
+  # CRLF must still classify, or the script leaves every bucket — unchecked, unexcluded,
+  # undisclosed. LC_ALL=C: the line is bytes, possibly not text in the caller's locale. A first
+  # line with no shebang prints nothing.
+  # The mode beside the name says whether the checker itself can read the dialect off that
+  # first line: DIRECT when the interpreter is the shebang's own word (or sits immediately
+  # after env), INDIRECT when it was reached through env's options and settings or through an
+  # applet runner (busybox) — lines the checker answers SC1008 for, an ERROR over this gate's
+  # blocking bar on a script that is clean. Those scripts stage to a dialect-named list and the
+  # run below names the dialect explicitly; the classifier read it, so the checker does not
+  # have to.
+  interp_line=$(LC_ALL=C awk 'NR == 1 {
+      if (substr($0, 1, 2) != "#!") exit
+      line = substr($0, 3)
+      gsub(/[\\t\\r]/, " ", line)
+      n = split(line, w, " ")
+      i = 1
+      mode = "direct"
+      name = w[1]
+      sub(/.*\\//, "", name)
+      if (name == "env") {
+        for (i = 2; i <= n; i++) {
+          if (w[i] == "-u" || w[i] == "--unset" || w[i] == "-C" || w[i] == "--chdir" || w[i] == "-P") { i++; continue }
+          if (w[i] ~ /^-/ || w[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) continue
+          break
+        }
+        name = (i <= n) ? w[i] : ""
+        sub(/.*\\//, "", name)
+        if (i > 2) mode = "indirect"
+      }
+      if (name == "busybox") { name = (i + 1 <= n) ? w[i + 1] : ""; mode = "indirect" }
+      print mode, name
+      exit
+    }' "$work/first-line") || exit 1
+  mode="\${interp_line%% *}"
+  interp="\${interp_line#* }"
+  case $interp in
+    (sh|bash|dash|ksh|sh[0-9]*|bash[0-9]*|dash[0-9]*|ksh[0-9]*|sh-[0-9]*|bash-[0-9]*|dash-[0-9]*|ksh-[0-9]*)
+      # ksh is in the checked set, not the excluded bucket: the checker names ksh among its
+      # native dialects (a ksh-shebang file gets real findings, no dialect error), so
+      # excluding it was a policy choice paid as a standing hole on every push of a repo
+      # that carries any ksh.
       case $file in
         (*/*) dir=\${file%/*} ;;
         (*) dir=. ;;
@@ -676,28 +898,54 @@ for entry do
         echo "etymd: cannot stage tracked file for shellcheck: $file" >&2
         exit 1
       }
-      printf "./%s\\0" "$file" >> "$work/scripts" || exit 1
+      if [ "$mode" = indirect ]; then
+        # The dialect this gate already read off the shebang — the checker cannot (SC1008 on
+        # that line itself, an ERROR over this gate's bar on a script that is clean) — so the
+        # script joins the list that runs with the dialect named explicitly.
+        case $interp in
+          (bash*) sc_dia="bash" ;;
+          (dash*) sc_dia="dash" ;;
+          (ksh*) sc_dia="ksh" ;;
+          (*) sc_dia="sh" ;;
+        esac
+        printf "./%s\\0" "$file" >> "$work/scripts-env-$sc_dia" || exit 1
+      else
+        printf "./%s\\0" "$file" >> "$work/scripts" || exit 1
+      fi
       printf . >> "$work/count" || exit 1 ;;
-    (1)
-      st=0
-      grep -qE "^#!.*[/ ]zsh([[:space:]].*)?$" "$work/first-line" || st=$?
-      case $st in
-        (0) printf . >> "$work/zsh-count" || exit 1 ;;
-        (1)
-          # Any other shebang (ksh, ash) is a script this gate cannot check; it gets its own
-          # bucket, announced by the hook like the zsh exclusion — a coverage hole that is
-          # silent is indistinguishable from coverage. A first line with no shebang at all is
-          # data, not a script, and lands in no bucket by design.
-          st=0
-          grep -qE "^#!" "$work/first-line" || st=$?
-          case $st in
-            (0) printf . >> "$work/other-count" || exit 1 ;;
-            (1) ;;
-            (*) exit 1 ;;
-          esac ;;
-        (*) exit 1 ;;
-      esac ;;
-    (*) exit 1 ;;
+    (mksh|pdksh|oksh|lksh)
+      # The ksh family's other names are ksh to their authors, and are checked, never
+      # excluded — but the checker's own refusal names only sh/bash/dash/ksh, and a
+      # mksh/pdksh/lksh shebang earns SC1008 at ERROR severity, over this gate's bar, on a
+      # script that is clean. They stage to their own list and the run below reads that
+      # list under the ksh dialect explicitly (--shell=ksh): what the name means, said to
+      # the checker instead of guessed from the shebang it does not know.
+      case $file in
+        (*/*) dir=\${file%/*} ;;
+        (*) dir=. ;;
+      esac
+      mkdir -p -- "$tree/$dir" && mv -- "$work/blob" "$tree/$file" || {
+        echo "etymd: cannot stage tracked file for shellcheck: $file" >&2
+        exit 1
+      }
+      printf "./%s\\0" "$file" >> "$work/scripts-ksh" || exit 1
+      printf . >> "$work/count" || exit 1
+      printf . >> "$work/ksh-alias-count" || exit 1 ;;
+    (zsh|zsh[0-9]*|zsh-[0-9]*)
+      printf . >> "$work/zsh-count" || exit 1 ;;
+    (ash|yash|posh|csh|tcsh|fish)
+      # Another shell is a script this gate does not check: the checker has no dialect mode
+      # for any of them that these raw blobs could name — a per-file directive could force
+      # the sh parser onto some, and the bytes this gate reads carry none. It gets its own
+      # bucket, announced by the hook like the zsh exclusion — a coverage hole that is
+      # silent is indistinguishable from coverage.
+      printf . >> "$work/other-count" || exit 1 ;;
+    (*)
+      # No shebang (data), or an interpreter that is not a shell at all (node, python3, ruby,
+      # perl, deno …): not a shell script, so no bucket and no announcement — counting every
+      # Node or Python tool as a shell coverage hole printed a standing line pushers learned to
+      # ignore, the opposite of what an announced hole is for.
+      ;;
   esac
 done
 `)
@@ -750,9 +998,10 @@ function shellcheckStep(): string {
 # the checker cannot parse it (SC1071 is a parser-level error no inline directive can silence),
 # so checking it would fail every push on the parser, not on the script. Excluded — and said so
 # at run time below, because a coverage hole that is silent is indistinguishable from coverage.
-# Any other interpreter (ksh, ash) is the same shape: counted in its own bucket and said so
-# below, never silently unread. Only a first line with no shebang at all lands nowhere — data,
-# not a script.
+# ksh IS in the checked set: the checker parses it natively, so an announced hole there was a
+# standing cost, not a reach limit. Any other shell (ash, csh, fish, …) is the zsh shape:
+# counted in its own bucket and said so below, never silently unread. A first line with no shebang, or a shebang naming an interpreter that is
+# not a shell (node, python3), lands nowhere — not a shell script, so no coverage hole.
 # The same honesty splits the unreadable: a regular file that exists but cannot be read blocks
 # the push (coverage would otherwise silently shrink), while a tracked path with nothing readable
 # behind it — a submodule entry, a dangling symlink — is counted and said so below as skipped,
@@ -777,29 +1026,49 @@ if command -v shellcheck >/dev/null 2>&1; then
     trap 'exit 1' 1 2 3 15
     # Every commit in each pushed range, never the tip alone: pushing two commits — a bad
     # script, then its fix — passed a tip-only read while the bad commit landed on the remote.
-    # An all-zero local sha is a delete (nothing to check). An all-zero REMOTE sha is a new
-    # branch: everything the pushed-to remote does not already have is being pushed, so the
-    # range is the local sha minus THAT remote's tracking refs — commits it received were gated
-    # when they landed there. Commits only OTHER remotes hold were gated by nobody (a fetch
-    # runs no hooks), so they stay in the range and are read here. $1 carries the pushed-to
-    # remote's name, but a push can name a URL instead (git push <url>), and --remotes=<url>
-    # matches no refs — it would negate nothing and check a fresh clone's entire history, the
-    # exact cost blowup this range design exists to avoid — so the narrow bound applies only
-    # where $1 names a remote this clone has configured; a URL push keeps the wide bound and
-    # its old residue. A remote sha this clone has never seen (the remote moved on since the
-    # last fetch) cannot bound a range, so it takes the same new-branch rule instead of
-    # refusing a push the gate could have read. The same subtraction bounds the EXISTING-branch
-    # range: a branch that merged the upstream drags commits a remote already holds into
-    # "$rsha..$lsha", and each was re-checked at its own tree, where later fixes do not exist —
-    # so that range is the local sha minus the remote sha AND the remote-tracking refs.
+    # An all-zero local sha is a delete (nothing to check). For an EXISTING branch the
+    # destination sha reported by the push bounds what that destination will receive; tracking
+    # refs may narrow that range further ONLY where they describe the push destination itself —
+    # a configured remote whose single push URL is its fetch URL, so its refs/remotes/<name>
+    # were fetched from the very host being pushed to. Every other push is described by
+    # nobody's tracking refs: a path or URL push has none of its own, and a remote whose
+    # fetch and push URLs differ is described by refs fetched from a DIFFERENT host. The
+    # subtraction exists so a branch that merged the upstream does not drag commits the
+    # destination already holds back into the range (each re-read at its own tree, where
+    # later fixes do not exist) — where no bound is faithful that saving is simply not
+    # taken. Both unfaithful shapes once zeroed the range while the destination held none
+    # of it: a branch created by path while an unrelated remote tracked its tip, and a
+    # named remote updated over a second URL whose fetch-side refs already carried the
+    # tip — exactly the pushed bytes, left unchecked. An all-zero REMOTE sha (a new branch)
+    # or one this clone has never seen cannot bound anything, so with no faithful bound the
+    # whole reachable history is checked: the cost a first push from a fresh clone already
+    # reads like (said up front below), never the unchecked-by-inference shape above — and
+    # never a refusal of a push the gate could have read, either. The faithful bound is a
+    # cost bound, not a proof: a commit that reached the remote ungated (pushed from a clone
+    # where these hooks sit inert, or with --no-verify) and was fetched into this clone
+    # stays outside the range — a known gap that only checks running on the remote's side
+    # (CI) can close — and commits only OTHER remotes hold were gated by nobody (a fetch
+    # runs no hooks), so they stay in the range and are read here. A faithful remote this
+    # clone never fetched negates nothing (no refs under refs/remotes/<name>/), so the range
+    # is the whole history — deliberate, and named below as it happens, never a silent
+    # skip. The cost is paid in checking, never in skipping, and it is NAMED — a long
+    # silent push reads as a hung one.
     # Enumeration failure refuses the push: a range
     # the gate could not list is a range it did not read.
     # (pattern) with both parens: bash 3.2 (macOS /bin/sh) cannot parse an unbalanced )
     # in a case pattern.
     # Resolved once, before the loop, from the same $1 git passed this hook.
-    bound="--remotes"
+    bound=""
     if git remote get-url "$1" >/dev/null 2>&1; then
-      bound="--remotes=$1"
+      fetch_url=$(git remote get-url "$1")
+      # --all on the push side: several push URLs describe several destinations, and no
+      # one of them may stand in for the fetch URL the tracking refs were read from.
+      if [ -n "$fetch_url" ] && [ "$(git remote get-url --push --all "$1")" = "$fetch_url" ]; then
+        bound="--remotes=$1"
+        if [ -z "$(git for-each-ref --count=1 --format=x "refs/remotes/$1/")" ]; then
+          echo "› shellcheck: remote $1 is configured but not fetched here — no tracking refs to bound the range, so the whole history is checked (a commit merely fetched from another remote was gated by nobody and stays checked)"
+        fi
+      fi
     fi
     : > "$shellcheck_tmp/shas" || exit 1
     printf '%s\\n' "$refs" | while read -r _lref lsha _rref rsha; do
@@ -810,11 +1079,24 @@ if command -v shellcheck >/dev/null 2>&1; then
       case "$rsha" in
         (*[!0]*)
           if git cat-file -e "\${rsha}^{commit}" 2>/dev/null; then
-            git rev-list "$lsha" --not "$rsha" "$bound"
-          else
+            if [ -n "$bound" ]; then
+              git rev-list "$lsha" --not "$rsha" "$bound"
+            else
+              # No faithful tracking bound (see above) — the destination sha alone
+              # bounds what that destination will receive.
+              git rev-list "$lsha" --not "$rsha"
+            fi
+          elif [ -n "$bound" ]; then
             git rev-list "$lsha" --not "$bound"
+          else
+            git rev-list "$lsha"
           fi ;;
-        (*) git rev-list "$lsha" --not "$bound" ;;
+        (*)
+          if [ -n "$bound" ]; then
+            git rev-list "$lsha" --not "$bound"
+          else
+            git rev-list "$lsha"
+          fi ;;
       esac >> "$shellcheck_tmp/shas" || exit 1
     done || {
       echo "etymd: could not enumerate the commits being pushed for shellcheck" >&2
@@ -834,8 +1116,12 @@ if command -v shellcheck >/dev/null 2>&1; then
     # A checker upgrade can flag bytes nobody touched: a new shellcheck release adds checks
     # that fire on scripts already sitting on the remote, and the per-commit read below only
     # re-reads what a commit touches — those findings would wait for each script's next edit.
-    # The checker's own version is stamped inside the git dir (never the working tree, so no
-    # repo grows an untracked file for bookkeeping); when it moves, every commit of this push
+    # The checker's own version is stamped inside the COMMON git dir (never the working tree,
+    # so no repo grows an untracked file for bookkeeping, and never a linked worktree's
+    # private dir: --git-dir is per-worktree, so each worktree would baseline its own checker
+    # version and a checker upgrade would re-read whole only in the worktree that saw it —
+    # --git-common-dir is one stamp shared by every worktree of the clone); when the version
+    # moves, every commit of this push
     # is checked whole — once, after the change, not on every push as the old gate did. A
     # missing stamp is a first adoption, not a change (the adopting push is covered by the
     # gate-install trigger below); a stamp that cannot be read is doubt, and doubt points at
@@ -844,7 +1130,7 @@ if command -v shellcheck >/dev/null 2>&1; then
     # whole-tree read instead of trusting a re-baseline that never completed — a write that
     # cannot happen at all only means the next push re-checks whole again — never less
     # coverage.
-    checker_stamp="$(git rev-parse --git-dir 2>/dev/null)/etymd-shellcheck-version"
+    checker_stamp="$(git rev-parse --git-common-dir 2>/dev/null)/etymd-shellcheck-version"
     checker_ver=$(shellcheck --version 2>/dev/null | sed -n 's/^version: //p' | head -n 1)
     force_whole=0
     if [ -f "$checker_stamp" ]; then
@@ -865,7 +1151,13 @@ if command -v shellcheck >/dev/null 2>&1; then
     sc_kept=""
     sc_dropped=0
     sc_prev=""
+    # Globbing is OFF for exactly this loop, and back on after it: the unquoted expansion
+    # word-splits AND path-expands, so a token carrying * ? [ would first expand against
+    # the repo root (the hook's cwd) and hand the checker different words than the caller
+    # exported — matched or not, silently. The word-splitting is the point and stays; the
+    # glob side door contradicts the loop's own business, which is exact token handling.
     # shellcheck disable=SC2086  # word-splitting is the point: one option token per word, as shellcheck reads them itself
+    set -f
     for sc_opt in \${SHELLCHECK_OPTS:-}; do
       case "$sc_opt" in
         (-f|-f*|-S|-S*|--format|--severity|--format=*|--severity=*)
@@ -881,6 +1173,7 @@ if command -v shellcheck >/dev/null 2>&1; then
           ;;
       esac
     done
+    set +f
     sc_kept=\${sc_kept# }
     if [ "$sc_dropped" -eq 1 ]; then
       echo "› shellcheck: format/severity override in SHELLCHECK_OPTS ignored — the verdict reads gcc format at style severity"
@@ -893,7 +1186,10 @@ if command -v shellcheck >/dev/null 2>&1; then
         echo "✗ shellcheck: cannot read commit $(git rev-parse --short "$sha" 2>/dev/null || echo "$sha") — refusing the push rather than certifying bytes this gate did not read" >&2
         exit 1
       fi
-      : > "$shellcheck_tmp/scripts" && : > "$shellcheck_tmp/count" \\
+      : > "$shellcheck_tmp/scripts" && : > "$shellcheck_tmp/scripts-ksh" \\
+        && : > "$shellcheck_tmp/scripts-env-sh" && : > "$shellcheck_tmp/scripts-env-bash" \\
+        && : > "$shellcheck_tmp/scripts-env-dash" && : > "$shellcheck_tmp/scripts-env-ksh" \\
+        && : > "$shellcheck_tmp/count" && : > "$shellcheck_tmp/ksh-alias-count" \\
         && : > "$shellcheck_tmp/zsh-count" && : > "$shellcheck_tmp/other-count" \\
         && : > "$shellcheck_tmp/skip-count" || exit 1
       # Only the paths this commit adds, copies, modifies, renames or retypes against its first
@@ -916,14 +1212,16 @@ if command -v shellcheck >/dev/null 2>&1; then
       # name ending in pre-push just before the newline passed for the gate. A leading **/ matches at
       # the root and at every depth. GIT_LITERAL_PATHSPECS, where a caller exports it, would
       # read the glob as a plain path and find nothing — the narrow path, in silence — so that
-      # one call runs with it cleared.
+      # call runs with the variable UNSET (env -u), not set-but-empty: today's git parses an
+      # empty value as unset, but the interface guarantees only the unset state, and a future
+      # git reading any non-NULL value as set would kill the glob trigger silently.
       if git rev-parse -q --verify "\${sha}^1^{commit}" >/dev/null 2>&1; then
         git diff-tree -r -z --name-only --no-commit-id --diff-filter=ACMRT "\${sha}^1" "$sha" > "$shellcheck_tmp/tracked" \\
-          && GIT_LITERAL_PATHSPECS='' git diff-tree -r -z --name-only --no-commit-id "\${sha}^1" "$sha" \\
+          && env -u GIT_LITERAL_PATHSPECS git diff-tree -r -z --name-only --no-commit-id "\${sha}^1" "$sha" \\
             -- ':(glob)**/.shellcheckrc' ':(glob)**/discover-shell-scripts.sh' ':(glob)**/pre-push' > "$shellcheck_tmp/gate-touched"
       else
         git diff-tree -r -z --name-only --no-commit-id --root "$sha" > "$shellcheck_tmp/tracked" \\
-          && GIT_LITERAL_PATHSPECS='' git diff-tree -r -z --name-only --no-commit-id --root "$sha" \\
+          && env -u GIT_LITERAL_PATHSPECS git diff-tree -r -z --name-only --no-commit-id --root "$sha" \\
             -- ':(glob)**/.shellcheckrc' ':(glob)**/discover-shell-scripts.sh' ':(glob)**/pre-push' > "$shellcheck_tmp/gate-touched"
       fi || {
         echo "etymd: cannot enumerate the paths $short changes for shellcheck" >&2
@@ -1010,6 +1308,7 @@ if command -v shellcheck >/dev/null 2>&1; then
         done
       fi
       count=$(wc -c < "$shellcheck_tmp/count") || exit 1
+      ksh_alias_count=$(wc -c < "$shellcheck_tmp/ksh-alias-count") || exit 1
       zsh_count=$(wc -c < "$shellcheck_tmp/zsh-count") || exit 1
       other_count=$(wc -c < "$shellcheck_tmp/other-count") || exit 1
       skip_count=$(wc -c < "$shellcheck_tmp/skip-count") || exit 1
@@ -1019,6 +1318,7 @@ if command -v shellcheck >/dev/null 2>&1; then
       # accepts surrounding whitespace), so every consumer below sees a canonical integer.
       # Not tr in a pipeline: the pipeline would report tr's status and mask a failed wc.
       count=$((count))
+      ksh_alias_count=$((ksh_alias_count))
       zsh_count=$((zsh_count))
       other_count=$((other_count))
       skip_count=$((skip_count))
@@ -1029,7 +1329,7 @@ if command -v shellcheck >/dev/null 2>&1; then
         echo "› shellcheck: $((zsh_count)) zsh script(s) excluded — shellcheck cannot parse zsh (SC1071); not checked, not failed"
       fi
       if [ "$other_count" -gt 0 ]; then
-        echo "› shellcheck: $((other_count)) script(s) under another interpreter (ksh, ash, …) — outside the sh dialects; not checked, not failed"
+        echo "› shellcheck: $((other_count)) script(s) under another interpreter (ash, …) — not in the checked set by policy, not by the checker's reach; not checked, not failed"
       fi
       if [ "$count" -eq 0 ]; then
         echo "› shellcheck: no shell script $where — nothing to check there"
@@ -1039,44 +1339,146 @@ if command -v shellcheck >/dev/null 2>&1; then
         # scripts again for advice). The error/warning lines in the one output ARE the blocking
         # verdict; every other line is the advice — one read of one run instead of two passes
         # over files already read.
-        out=$( cd "$tree" && env SHELLCHECK_OPTS="$sc_kept" xargs -0 shellcheck -S style -f gcc -- < "$shellcheck_tmp/scripts" 2> "$shellcheck_tmp/err" )
-        sc_rc=$?
-        err=$(cat "$shellcheck_tmp/err")
-        blocking=$(printf '%s\\n' "$out" | grep -E ':[0-9]+:[0-9]+: (warning|error):' || true)
-        # xargs folds the checker's own exit status into 1 (BSD) or 123 (GNU), so findings and
-        # "the checker itself failed" can share a number; stderr separates them — and both block,
-        # exactly as a failed run of the old blocking pass always did.
-        if [ -n "$blocking" ] || [ -n "$err" ] || { [ "$sc_rc" -ne 0 ] && [ "$sc_rc" -ne 1 ] && [ "$sc_rc" -ne 123 ]; }; then
+        # The ksh family's aliases (mksh, pdksh, oksh, lksh) get their own run with the ksh
+        # dialect named explicitly: the checker does not know those shebangs, and answers
+        # SC1008 at ERROR severity — over this gate's bar — for scripts that are clean. Both
+        # lists are read by the same function, held to the same verdict bar.
+        sc_run() {
+          # $1: the staged list to read; $2...: dialect flags handed to the checker.
+          sc_list=$1
+          shift
+          # An empty list (this commit's scripts may all sit in the OTHER list) never
+          # reaches the checker: xargs would hand it no operand and it would read the
+          # hook's own stdin instead of files.
+          [ -s "$sc_list" ] || return 0
+          out=$( cd "$tree" && env SHELLCHECK_OPTS="$sc_kept" xargs -0 shellcheck "$@" -S style -f gcc -- < "$sc_list" 2> "$shellcheck_tmp/err" )
+          sc_rc=$?
+        # The 2> redirect hangs off the checker command, so a failed cd leaves the err file
+        # never created: the read is guarded, and an unread stderr is empty, never fatal.
+        err=$(cat "$shellcheck_tmp/err" 2>/dev/null) || true
+        # The verdict is read in three reads, each closed against a fold that used to pass
+        # pushes: a broken grep (status 2 or more) read as "no findings"; a run that exited
+        # nonzero while saying nothing (nothing was checked — a failed cd) read as clean; a
+        # severity word the patterns do not know (a checker that renamed a level) shipped real
+        # findings as advice. The reads below refuse on all three, and on output that stops
+        # parsing as gcc lines at all — drift is doubt, and doubt blocks.
+        # The blocking read takes the lines the bar sits at, ANCHORED to the start of the line:
+        # the old unanchored pattern also matched a finding-shaped PATH — a script named
+        # "p:12:3: warning:s.sh" put its own name over the bar and refused a push over advice.
+        # The path half is greedy (.+), so a colon-bearing tracked path parses with its real
+        # severity — the anchored [^:]+ path read its warnings and errors as advice, shipping
+        # them (fail-open, the worst direction for a gate). The price, written down: a path
+        # that itself embeds ":N:N: warning: " — a literal finding header INSIDE a filename —
+        # can promote its own advice line over the bar. That shape refuses a push it should
+        # pass (fail-closed, named in the output), the safe side of the trade; the doubt read
+        # below still refuses when output stops parsing as gcc lines at all.
+        block_pat='^.+:[0-9]+:[0-9]+: (warning|error): '
+        # The doubt read accepts the severities the checker emits at advice level too (note,
+        # style, info) and tolerates colons inside the path — its question is not "is this
+        # blocking?" but "is this a finding line at all?". A severity word outside the set, or
+        # a line that is not a gcc finding, is the checker drifting under the gate.
+        head_pat='^.+:[0-9]+:[0-9]+: (error|warning|note|style|info): '
+        # grep's own status, captured on its own line (the classifier's match/error rule):
+        # "no match" (1) is a verdict — clean of blocking lines; a failure (2 or more) is the
+        # READER failing, and \`|| true\` folded the two into one silence that passed pushes
+        # whose verdict was never read.
+        st=0
+        blocking=$(printf '%s\\n' "$out" | grep -E "$block_pat") || st=$?
+        if [ "$st" -ge 2 ]; then
+          echo "etymd: could not read the shellcheck verdict (grep exited $st) — refusing the push rather than passing a verdict this gate did not read" >&2
+          exit 1
+        fi
+        # Doubt, not clean: a run that exits nonzero while saying nothing on stdout, or while
+        # saying something that is not a finding line, refuses. Advice-only runs (note/style/
+        # info lines) parse fine and pass: the checker exits 1 for findings of ANY level, and
+        # xargs folds that into 1 (BSD) or 123 (GNU) — the statuses of a run that said
+        # something, never of a clean one (a clean run is 0, and a checked-nothing run —
+        # a failed cd — has empty stdout AND nonzero status, which is doubt by definition).
+        doubt=0
+        if [ "$sc_rc" -ne 0 ]; then
+          if [ -z "$out" ]; then
+            doubt=1
+          else
+            st=0
+            printf '%s\\n' "$out" | grep -qEv "$head_pat" || st=$?
+            [ "$st" -ne 1 ] && doubt=1
+          fi
+        fi
+        # stderr is a diagnosis printed UNDER a refusal, never the verdict itself: the checker
+        # crashing writes its reason there, and a nonzero status is what makes that a refusal —
+        # a checker that exits CLEAN while chattering on stderr (a warning it does not count as
+        # a finding) does not stop a push its findings cleared, because stderr alone was never
+        # the old gate's bar either.
+        if [ -n "$blocking" ] || [ "$doubt" -eq 1 ] \\
+          || { [ "$sc_rc" -ne 0 ] && { [ -n "$err" ] || { [ "$sc_rc" -ne 1 ] && [ "$sc_rc" -ne 123 ]; }; }; }; then
           if [ -n "$err" ]; then
             printf '%s\\n' "$err"
           fi
           if [ -n "$blocking" ]; then
             printf '%s\\n' "$blocking"
+            echo "  fix, or justify inline with '# shellcheck disable=SCxxxx  # why'"
+          else
+            if [ -n "$out" ]; then
+              printf '%s\\n' "$out"
+            fi
+            echo "  the checker exited $sc_rc with output this gate cannot read as findings — nothing was checked, or a severity/format this gate does not know; refusing rather than passing it as advice"
           fi
-          echo "  fix, or justify inline with '# shellcheck disable=SCxxxx  # why'"
           exit 1
+        fi
+        if [ -n "$err" ]; then
+          echo "  · the checker wrote to stderr but exited clean — diagnosis, not a verdict:"
+          printf '%s\\n' "$err" | sed 's/^/    /'
         fi
         # Everything below the blocking bar, shown once the push is already cleared. Never affects
         # the exit code — advice that can fail a push is not advice. ERE on purpose: the '\\|'
         # alternation this replaced is a GNU-ism BSD grep reads literally, which reprinted the
-        # blocking findings verbatim as "advice" on a BSD desk.
-        advice=$(printf '%s\\n' "$out" | grep -Ev ':[0-9]+:[0-9]+: (warning|error):' || true)
-        if [ -n "$advice" ]; then
-          echo "  · style/info (not blocking):"
-          printf '%s\\n' "$advice" | sed 's/^/    /'
+        # blocking findings verbatim as "advice" on a BSD desk. The same anchored pattern as the
+        # blocking read, complemented: a line over the bar is never also advice.
+          advice=$(printf '%s\\n' "$out" | grep -Ev "$block_pat" || true)
+          if [ -n "$advice" ]; then
+            echo "  · style/info (not blocking):"
+            printf '%s\\n' "$advice" | sed 's/^/    /'
+          fi
+        }
+        sc_run "$shellcheck_tmp/scripts"
+        if [ "$ksh_alias_count" -gt 0 ]; then
+          echo "› shellcheck: $((ksh_alias_count)) of them under the ksh family's aliases (mksh, pdksh, oksh, lksh) — the checker does not know those shebangs, so that list runs with the ksh dialect named explicitly"
         fi
+        sc_run "$shellcheck_tmp/scripts-ksh" --shell=ksh
+        # Shebangs that name their interpreter only through env's options and settings
+        # (env -S -u HOME bash -e) or an applet runner (busybox sh): the classifier read the
+        # dialect, the checker cannot recover it from that line — it answers SC1008 at ERROR
+        # severity, over this gate's bar, on a script that is clean. Those lists run with the
+        # dialect named explicitly, the same shape as the ksh aliases above.
+        for sc_dia in sh bash dash ksh; do
+          sc_env_list="$shellcheck_tmp/scripts-env-$sc_dia"
+          if [ -s "$sc_env_list" ]; then
+            sc_env_n=$(tr -cd '\\0' < "$sc_env_list" | wc -c) || exit 1
+            echo "› shellcheck: $((sc_env_n)) script(s) name their interpreter only through env options or an applet runner — the checker cannot read a dialect from that shebang, so they run with the $sc_dia dialect named explicitly"
+            sc_run "$sc_env_list" "--shell=$sc_dia"
+          fi
+        done
       fi
       rm -rf "$tree" || {
         # The checks passed; only the removal failed. A bare nonzero exit here read as a gate
-        # failure with no diagnosis — name the tree so the residue can be found and removed.
-        echo "✗ shellcheck: could not remove the checked tree $tree — cleanup failed after the checks ran; refusing the push" >&2
+        # failure with no diagnosis — and the exit trap would then delete the very residue
+        # this branch is about to name, making the message a promise the hook breaks itself.
+        # So the traps are cleared FIRST (the root scratch survives with the tree), and the
+        # message says what actually happens: the tree stays where it is, for removal by hand.
+        trap - 0 1 2 3 15
+        echo "✗ shellcheck: could not remove the checked tree $tree — cleanup failed after the checks ran; the tree is left in place for removal by hand; refusing the push" >&2
         exit 1
       }
     done
     # The re-baseline stamp is written here, after every commit's checks passed: a refused or
     # interrupted push never reaches this line, so the next push re-runs the whole-tree read
-    # rather than trusting a re-baseline that did not complete.
-    printf '%s\\n' "$checker_ver" > "$checker_stamp" 2>/dev/null || true
+    # rather than trusting a re-baseline that did not complete. And only when the loop above
+    # read at least one commit: a push with nothing in range (a terminal run, deletes only, a
+    # rollback) never consumed the whole-tree trigger, so stamping the new version there would
+    # baseline a checker upgrade that no whole read ever followed.
+    if [ -n "$shas" ]; then
+      printf '%s\\n' "$checker_ver" > "$checker_stamp" 2>/dev/null || true
+    fi
   ) || exit 1
 else
   echo "› shellcheck skipped (not on PATH) — install it to gate this repo's shell scripts"
@@ -1099,7 +1501,10 @@ fi`
  * The shellcheck step is deliberately NOT routed through it: its git enumerations must see
  * the real repo the push runs from. The audit step IS routed through it: it runs inside a
  * materialised worktree of the pushed tip, where a child git inheriting git's exported
- * names would ignore the worktree it stands in and read the pushing checkout instead.
+ * names would ignore the worktree it stands in and read the pushing checkout instead. The
+ * repo-owned seam call is routed through it too: a guard whose tests build fixture
+ * repositories inherits the same hazard, and the runner is emitted before the seam so the
+ * function exists where the seam calls it.
  */
 const SCRUBBED_RUNNER = `
 # Gate steps run scrubbed of git's exported GIT_* names: a child git that inherits them ignores
@@ -1148,9 +1553,13 @@ export function generatePrePushHook(
   const failOn = gates?.failOn ?? "risk"
   const auditStep = `
 # The truth gate reads the bytes BEING PUSHED: each pushed tip is materialised as a detached
-# worktree of its own commit and audited there, the same subject rule the shell gate above
-# applies — and the same raw-blob rule: the worktree is added --no-checkout and populated
-# entry by entry from git's object store (\`git cat-file blob\`, one process per file — the
+# worktree of its own commit and audited there. The TIP only, unlike the shell gate above,
+# which reads every commit in the range: what the audit judges — whether the instructions
+# describe the repo — is a property of the state a reader checks out, and a lie that an
+# intermediate commit introduced and a later one removed misleads no one at the tip. The cost
+# is the reason it stops there: one materialised tree and one audit per commit would multiply
+# the push by the range length. What the audit shares with the shell gate is the raw-blob
+# rule: the worktree is added --no-checkout and populated entry by entry from git's object store (\`git cat-file blob\`, one process per file — the
 # price of never converting). A checkout would run every tracked file's smudge filters and
 # let an unrelated one's failure refuse the push, and \`git archive\` is no way out either:
 # it honours export-ignore (a file so marked would leave the audit silently) and it runs
@@ -1164,15 +1573,127 @@ export function generatePrePushHook(
 # node_modules is linked into the audit tree (best effort — a committed node_modules path stays
 # the commit's), because a tree without it degrades every command claim the audit cannot resolve
 # to an installed binary into "unverifiable, skipped", and dead commands are exactly what this
-# gate exists to catch. hooksPath is neutralised for the materialisation
-# itself so no hook of the pushed tree runs as a side effect of this read; the audit inside
-# sees the repo's own config. It runs scrubbed (run_gate): a child git inheriting git's
-# exported names would ignore the worktree it stands in. A push that carries no commits
-# (deletes only) audits nothing, and says so.
-if command -v etymd >/dev/null 2>&1; then
+# gate exists to catch. The link cuts the other way too: command claims resolve against
+# TODAY'S install, so a pushed tip whose dependencies differ from the checkout's — a binary
+# this checkout has and the tip never pinned, or a different version of one it did — would
+# verify against binaries its commit never had. The reuse is therefore input-matched, never
+# unconditional: the link is made only when the tip's dependency inputs — the manifest and
+# the lockfile, read as raw blobs like every other byte of the tip — are byte-identical to
+# the pushing checkout's, and a tip whose inputs differ audits as an install-less tree: its
+# command claims degrade to that same disclosed "unverifiable, skipped", so coverage is lost
+# only where the answer would have been about the wrong install anyway. hooksPath is neutralised for the materialisation
+# itself so no hook of the pushed tree runs as a side effect of this read, and pinned for the
+# audit inside (env config set after the scrub): the audit's own git children — a diff
+# refreshing the index read-tree filled — would otherwise fire the pushed tree's
+# post-index-change, the pushed commit's bytes at the pusher's permissions. Only hooksPath is
+# pinned; the rest of the repo's config reaches the audit as before. The materialisation and
+# the audit both run scrubbed (run_gate):
+# a child git inheriting git's exported names ignores the worktree it stands in, so read-tree
+# would write the pushing checkout's index while the audit tree's stayed empty. A push that carries no commits
+# (deletes only) audits nothing, and says so. A ref that resolves to no commit — a tag
+# pointing at a blob or a tree — has no tree of scripts to audit either: worktree add
+# cannot stand one up, and refusing the push for that rejects a valid tag, so it is
+# skipped with the same disclosure the shell gate gives its unparsable dialects. But
+# "no commit" must be POSITIVELY identified before that skip is taken: the failure of a
+# single reachability probe reads the same for a readable blob and for an object this
+# clone cannot read, and unreadable pushed bytes once took the skip meant for the
+# harmless ones. The tip is typed outright and a tag is peeled and typed again; only a
+# positively-typed blob or tree is the skip, and anything unreadable or untypable
+# refuses the push — bytes the gate did not read are not bytes it certifies. Every
+# exit — a refused audit, a failed
+# materialisation, a signal — deregisters the tip's worktree before its directory goes:
+# removing only the directory left a registration pointing at nothing behind every failed
+# push. Only this hook's own worktree is named, never a prune, which would also drop the
+# registrations of the repo's other worktrees whose directories happen to be away.
+# The audit tool is resolved ONCE, here at hook scope, and anchored to an absolute path:
+# the audit runs with the materialised tree as its cwd, and a lookup by name from there
+# lets the tree under audit supply its own auditor — a relative PATH component resolves
+# differently once the cwd is the audited tree, so a tree that ships a self-clearing etymd
+# at its root would audit itself. Whatever command -v names is fixed against the checkout
+# before any cd can change what it resolves to.
+${auditToolResolution(selfBuild)}
+case $etymd_bin in
+  (/*) ;;
+  (*) [ -n "$etymd_bin" ] && etymd_bin="$PWD/$etymd_bin" ;;
+esac
+if [ -n "$etymd_bin" ]; then
+  # The tool is not the only lookup that happens with the cwd inside the audited tree:
+  # run_gate's env, and the node runtime that etymd's /usr/bin/env shebang resolves, search
+  # PATH there too, and the caller's PATH may carry an empty segment, "." or a relative
+  # entry — each of which means the audited tree once the cd lands. So the audit runs on a
+  # PATH this hook chooses — trusted locations only, never the caller's: the resolved
+  # tool's directory, node's own directory when it lives elsewhere (resolved like
+  # etymd_bin: a relative result is anchored to this checkout's cwd), then the system
+  # directories. Every entry is absolute by construction, and no pushed executable — env,
+  # node, git, whatever the audit or its helpers spawn — is ever on the audit's search
+  # path at all. Absoluteness alone is not the guarantee: a directory that itself contains
+  # ':' cannot be ONE entry — PATH splits it at the delimiter, and the tail of a
+  # colon-bearing absolute directory is a RELATIVE entry, resolving against the audited
+  # tree once the audit's cd lands, so a tree shipping that tail's env or node receives
+  # the very lookups this construction exists to keep off pushed bytes. Such a directory
+  # is refused below, naming it, rather than the audit running exposed.
+  audit_path=$(dirname "$etymd_bin")
+  node_bin=$(command -v node 2>/dev/null) || node_bin=
+  node_dir=
+  case $node_bin in
+    (/*) node_dir=$(dirname "$node_bin") ;;
+    (?*) node_dir="$PWD/$(dirname "$node_bin")" ;;
+  esac
+  case $audit_path in
+    (*:*)
+      echo "✗ etymd audit: the audit tool's directory ($audit_path) contains ':' — PATH would split it into a relative entry and the pushed tree could supply the audit's helpers; refusing the push. Rename or move that directory and push again" >&2
+      exit 1
+      ;;
+  esac
+  case $node_dir in
+    (*:*)
+      echo "✗ etymd audit: node's directory ($node_dir) contains ':' — PATH would split it into a relative entry and the pushed tree could supply the audit's helpers; refusing the push. Rename or move that directory and push again" >&2
+      exit 1
+      ;;
+  esac
+  case :$audit_path: in
+    (*":$node_dir:"*) ;;
+    (*) audit_path="$audit_path\${node_dir:+:$node_dir}" ;;
+  esac
+  audit_path="$audit_path:/usr/bin:/bin:/usr/sbin:/sbin"
+  # The source repository, resolved ONCE with the inherited environment intact and passed
+  # as a flag to every scrubbed git call below: run_gate strips the exported GIT_* names,
+  # and a checkout whose repository is known only through GIT_DIR — no .git pointer in its
+  # working directory — left every scrubbed git standing in no repository at all, so
+  # worktree add built its tree against whatever repository git walked up to from the
+  # hook's directory instead, and the audit never saw the pushed tree. A flag survives
+  # the scrub; the environment does not. Made absolute, because rev-parse may answer
+  # relative to the directory the hook started in.
+  src_git_dir=$(git rev-parse --git-dir 2>/dev/null) || {
+    echo "✗ etymd audit: cannot resolve this repository's git directory — refusing the push rather than auditing from an unnamed repository" >&2
+    exit 1
+  }
+  case "$src_git_dir" in /*) ;; *) src_git_dir="$(pwd)/$src_git_dir" ;; esac
+  # The audit's screener probe resolves its runner the way this hook resolves the screen:
+  # CONTENT_GATE first, then a dev-build arm that executes a CLI built inside the audited
+  # tree, then PATH. A forwarded branch shipping that arm's marker beside an executable
+  # built CLI would have the audit run the branch's own code with the pusher's permissions —
+  # so pin the probe before it runs: CONTENT_GATE is its first-priority arm, and run_gate
+  # passes it through (it scrubs only git's exported GIT_* names). The pinned value is the
+  # same trusted, absolutised binary the audit itself runs; the pusher's own override, if
+  # any, stays theirs.
+  CONTENT_GATE=\${CONTENT_GATE:-$etymd_bin}
+  # A RELATIVE override was validated against THIS checkout (the preflight's -x test ran from
+  # the hook's cwd); the audit below runs with the materialised tree as its working
+  # directory, where the same relative name resolves against the PUSHED TIP — a different
+  # file, possibly different bytes, that the validation never saw, executed with the
+  # pusher's permissions. Anchored to the pushing checkout here, before any cd, so the
+  # audit resolves the binary this hook checked.
+  case $CONTENT_GATE in
+    ("") ;;
+    (/*) ;;
+    (*) CONTENT_GATE="$PWD/$CONTENT_GATE" ;;
+  esac
+  export CONTENT_GATE
   (
     audit_tmp=$(mktemp -d) || exit 1
-    trap 'rm -rf "$audit_tmp"' 0
+    wt=""
+    trap '[ -z "$wt" ] || run_gate git --git-dir="$src_git_dir" -c core.hooksPath=/dev/null worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$audit_tmp"' 0
     trap 'exit 1' 1 2 3 15
     : > "$audit_tmp/tips" || exit 1
     printf '%s\\n' "$refs" | while read -r _lref lsha _rref rsha; do
@@ -1188,41 +1709,249 @@ if command -v etymd >/dev/null 2>&1; then
     [ -n "$tips" ] || echo "› etymd audit: no commit in the pushed refs (deletes only, or nothing new) — nothing to audit"
     tab=$(printf '\\t')
     for tip in $tips; do
+      # Only a ref that resolves to a commit has a tree to audit (see the block comment);
+      # anything else is skipped with disclosure, never refused and never silent. But
+      # "anything else" must be POSITIVELY identified first: the old single probe cannot
+      # tell a readable blob from an object this clone cannot read (the same failure for
+      # both), and an unreadable one once sailed through as a "tagged blob" — pushed bytes
+      # the audit never saw. The tip is typed outright; a tag is peeled and its final
+      # object typed. Only a positively-typed blob or tree is the harmless skip, and
+      # anything unreadable or untypable refuses the push: bytes the gate did not read
+      # are not bytes it certifies.
+      tip_type=$(git cat-file -t "$tip" 2>/dev/null) || tip_type=""
+      case "$tip_type" in
+        (blob|tree)
+          echo "› etymd audit: $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") is a $tip_type (a tagged blob or tree?) — no tree to audit; not audited, not failed"
+          continue ;;
+        ("")
+          echo "✗ etymd audit: cannot read pushed object $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") — refusing the push rather than certifying bytes this gate did not read" >&2
+          exit 1 ;;
+      esac
+      if [ "$tip_type" = tag ]; then
+        if ! peeled=$(git rev-parse --verify "\${tip}^{}" 2>/dev/null) \\
+          || ! peeled_type=$(git cat-file -t "$peeled" 2>/dev/null); then
+          echo "✗ etymd audit: cannot read what $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") points at — refusing the push rather than certifying bytes this gate did not read" >&2
+          exit 1
+        fi
+        case "$peeled_type" in
+          (commit) ;;
+          (blob|tree)
+            echo "› etymd audit: $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") resolves to a $peeled_type (a tagged blob or tree?) — no tree to audit; not audited, not failed"
+            continue ;;
+          (*)
+            echo "✗ etymd audit: $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") points at a $peeled_type — no tree to audit and no skip this gate certifies; refusing the push" >&2
+            exit 1 ;;
+        esac
+      fi
       wt=$(mktemp -d "$audit_tmp/tip.XXXXXX") || exit 1
-      if ! git -c core.hooksPath=/dev/null worktree add --detach --no-checkout -q "$wt" "$tip" 2>/dev/null \\
-        || ! git -C "$wt" -c core.hooksPath=/dev/null read-tree "$tip" \\
-        || ! git ls-tree -r -z "$tip" > "$audit_tmp/audit-entries"; then
-        echo "✗ etymd audit: could not materialise $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") for the audit — refusing the push rather than certifying bytes this gate did not read" >&2
+      # Materialised through run_gate, like the audit itself: git exports GIT_DIR and friends
+      # to this hook, and a child git that inherits them ignores its cwd — an unscrubbed
+      # read-tree writes the pushing checkout's REAL index while the audit tree's stays
+      # empty (the audit's enumeration then sees nothing), and an unscrubbed worktree add or
+      # ls-tree acts on the exporting repo instead of this one. The source git dir rides
+      # along as a flag on the scrubbed calls: the scrub that makes them safe is the same
+      # one that erases the inherited GIT_DIR a no-.git checkout depends on (read-tree
+      # keeps resolving through the audit worktree's own .git file). Git's own stderr is
+      # kept and printed under the refusal: a stale lock or a disk condition is something
+      # an operator can act on, a bare nonzero is not.
+      if ! run_gate git --git-dir="$src_git_dir" -c core.hooksPath=/dev/null worktree add --detach --no-checkout -q "$wt" "$tip" 2> "$audit_tmp/materialise.err" \\
+        || ! run_gate git -C "$wt" -c core.hooksPath=/dev/null read-tree "$tip" >> "$audit_tmp/materialise.err" 2>&1 \\
+        || ! run_gate git --git-dir="$src_git_dir" ls-tree -r -z "$tip" > "$audit_tmp/audit-entries" 2>> "$audit_tmp/materialise.err"; then
+        echo "✗ etymd audit: could not materialise $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") for the audit — refusing the push rather than certifying bytes this gate did not read; git's reason follows" >&2
+        cat "$audit_tmp/materialise.err" >&2
         exit 1
       fi
       st=0
-      xargs -0 sh -c 'wt=$1; tab=$2; shift 2; for record do
+      xargs -0 sh -c 'wt=$1; tab=$2; src=$3; shift 3
+        # The same GIT_* scrub as the hook run_gate, inlined: this loop is its own shell, the
+        # function is not in scope, and a cat-file inheriting git exported names would read
+        # the exporting repo objects, not this tip. The source git dir rides along as a flag
+        # ($3) for the same reason it does on the worktree add: the scrub erases GIT_DIR,
+        # and a checkout with no .git pointer of its own would leave these cat-files with
+        # no repository to read from at all.
+        gate() { env $(env | grep -o "^GIT_[A-Za-z0-9_]*" | sed "s/^/-u /") "$@"; }
+        gate_git() { gate git --git-dir="$src" "$@"; }
+        # A record path must stay inside the worktree: the git writers themselves refuse a
+        # tree entry whose name carries .., but a hand-forged or corrupted object reaches
+        # ls-tree verbatim, and an escaping name writes outside the tree this gate just
+        # built — refuse it like an unreadable entry: bytes this gate cannot safely place
+        # are bytes it will not certify.
+        for record do
           meta=\${record%%"$tab"*}
           file=\${record#*"$tab"}
+          case $file in
+            (""|/*|.|..|./*|../*|*/..|*/../*|*/.|*/./*)
+              echo "etymd: tracked path does not stay inside the audited tree: $file" >&2
+              exit 1 ;;
+          esac
           case \${meta%% *} in (160000) continue ;; esac
           case $file in (*/*) dir=\${file%/*} ;; (*) dir=. ;; esac
+          # Two escapes the lexical guard above cannot see, both live on a case-insensitive
+          # filesystem (the default APFS): distinct git paths can name ONE destination (Foo
+          # and foo both write $wt/foo — the second silently over the first), and a symlink
+          # staged for one entry carries the mkdir or blob write of any entry after it
+          # through itself, outside the tree this gate built. An ancestor that is a symlink,
+          # or a destination that already exists, is refused like an escaping name: bytes
+          # this gate cannot safely place, it will not certify.
+          case $file in
+            (*/*)
+              esc=\${file%/*}
+              while [ "$esc" != "." ] && [ "$esc" != "/" ]; do
+                if [ -L "$wt/$esc" ]; then
+                  echo "etymd: tracked path crosses a symlinked directory: $file (at $esc)" >&2
+                  exit 1
+                fi
+                case $esc in (*/*) esc=\${esc%/*} ;; (*) break ;; esac
+              done ;;
+          esac
+          if [ -e "$wt/$file" ] || [ -L "$wt/$file" ]; then
+            echo "etymd: tracked path collides with an already-materialised destination: $file" >&2
+            exit 1
+          fi
           mkdir -p -- "$wt/$dir" || exit 1
           case \${meta%% *} in
-            (120000) ln -s -- "$(git cat-file blob "\${meta##* }")" "$wt/$file" || exit 1 ;;
+            (120000)
+              # .etymd is the audit engine state root — the one path family the audit may
+              # write under (its scan cache; .etymd/cache is gitignored by design, so a
+              # tracked link there is never legitimate). A tracked symlink on that path
+              # would carry any such write through the link, onto a file outside the
+              # worktree this gate built; the invocation runs read-only, but the refusal
+              # stands regardless of vintage: bytes this gate cannot safely place, it
+              # will not certify. The name is case-folded before the test (tr with bare
+              # operands, not the bracket class — this whole script rides inside one
+              # single-quoted string in the emitted hook, so no single-quoted string sits
+              # inside it): a case-folding filesystem answers .ETYMD for .etymd, and the
+              # spelled-out test would carry engine writes through a link the folded one
+              # refuses.
+              file_folded=\$(printf %s "\$file" | tr A-Z a-z)
+              case \$file_folded in
+                (.etymd|.etymd/*)
+                  echo "etymd audit: \$file is tracked as a symlink — .etymd is the audit engine state root, and a link there could carry engine writes outside the audit worktree" >&2
+                  exit 1 ;;
+              esac
+              # A tracked link whose target leaves the audited tree is a read past it: the
+              # audit READS tracked paths and quotes matched text in findings, so a link to
+              # a private workstation file (absolute, or climbing with dot-dot) would put
+              # that content into push output and CI logs. The target is read once, then
+              # absolute targets are refused and relative ones walked LEXICALLY from the
+              # link own directory — dot-dot may climb, never past the audited root. The
+              # walk cannot be redirected mid-path: tracked ancestors were already refused
+              # as symlinks by the guard above, so no segment of the walk resolves through
+              # a link. An in-tree link still links; a link out of the tree refuses the push.
+              link_target=\$(gate_git cat-file blob "\${meta##* }") || exit 1
+              case \$link_target in
+                (/*)
+                  echo "etymd: tracked symlink \$file targets outside the audited tree (\$link_target) — refusing the push rather than reading through it" >&2
+                  exit 1 ;;
+              esac
+              walk=\$dir
+              rest=\$link_target
+              while [ -n "\$rest" ]; do
+                seg=\${rest%%/*}
+                case \$rest in (*/*) rest=\${rest#*/} ;; (*) rest= ;; esac
+                case \$seg in
+                  (""|.) ;;
+                  (..)
+                    case \$walk in
+                      (.)
+                        echo "etymd: tracked symlink \$file targets outside the audited tree (\$link_target) — refusing the push rather than reading through it" >&2
+                        exit 1 ;;
+                      (*)
+                        case \$walk in (*/*) walk=\${walk%/*} ;; (*) walk=. ;; esac ;;
+                    esac ;;
+                  (*)
+                    case \$walk in (.) walk=\$seg ;; (*) walk=\$walk/\$seg ;; esac ;;
+                esac
+              done
+              ln -s -- "\$link_target" "\$wt/\$file" || exit 1 ;;
             (*)
-              git cat-file blob "\${meta##* }" > "$wt/$file" || exit 1
+              gate_git cat-file blob "\${meta##* }" > "$wt/$file" || exit 1
               case \${meta%% *} in (100755) chmod +x "$wt/$file" || exit 1 ;; esac ;;
           esac
-        done' sh "$wt" "$tab" < "$audit_tmp/audit-entries" || st=$?
+        done' sh "$wt" "$tab" "$src_git_dir" < "$audit_tmp/audit-entries" || st=$?
       if [ "$st" -ne 0 ]; then
         echo "✗ etymd audit: could not materialise $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") for the audit — a tracked entry could not be written as its raw blob — refusing the push rather than certifying bytes this gate did not read" >&2
         exit 1
       fi
-      # The checkout's installed binaries, linked in for the audit run (see the block comment):
-      # any failure here only restores the skip-with-disclosure behaviour, never blocks a push.
-      checkout_root=$(git rev-parse --show-toplevel 2>/dev/null) \\
-        && [ -d "$checkout_root/node_modules" ] \\
-        && ln -s "$checkout_root/node_modules" "$wt/node_modules" || :
-      echo "› etymd audit --no-ledger --fail-on ${failOn} (at $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip"), the pushed tip)"
-      if ! (cd "$wt" && run_gate etymd audit --no-ledger --fail-on ${failOn}); then
+      # The checkout's installed binaries, linked in for the audit run (see the block
+      # comment): any failure here only restores the skip-with-disclosure behaviour, never
+      # blocks a push. The link is made only where the audit tree has no node_modules entry
+      # of its own: \`ln -s target dir\` with an EXISTING directory grafts the link INSIDE it
+      # ($wt/node_modules/node_modules), and through a symlinked one the write follows it
+      # OUTSIDE the audit tree — a committed node_modules entry, file, directory or link,
+      # stays the commit's, exactly as the block comment claims. -e reads through a link
+      # whose target exists; -L catches the dangling one where -e reads absent — either way
+      # the destination entry is present and the link is not made. show-toplevel runs
+      # through the scrub like the materialisation: an exported GIT_WORK_TREE answers for
+      # the exporting repo, and the link would be looked for in the wrong checkout. The
+      # source git dir rides along as a flag here too, so a no-.git checkout still finds
+      # its repository once the scrub has erased GIT_DIR.
+      checkout_root=$(run_gate git --git-dir="$src_git_dir" rev-parse --show-toplevel 2>/dev/null) || :
+      if [ -n "$checkout_root" ] && [ -d "$checkout_root/node_modules" ] \\
+        && [ ! -e "$wt/node_modules" ] && [ ! -L "$wt/node_modules" ]; then
+        # Input match (the block comment's contract): the tip's dependency inputs, read as
+        # raw blobs like every other byte of the tip, against the pushing checkout's bytes.
+        # The first difference — or an input the checkout carries that the tip does not
+        # declare — skips the link with disclosure, and the tip audits as an install-less
+        # tree. A blob that cannot be read fails its comparison the same way: doubt skips
+        # the link, it never verifies a commit against an install it never declared.
+        dep_link=1
+        dep_why=
+        for dep_name in package.json package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml bun.lock bun.lockb; do
+          if run_gate git --git-dir="$src_git_dir" cat-file -e "$tip:$dep_name" 2>/dev/null; then
+            run_gate git --git-dir="$src_git_dir" cat-file blob "$tip:$dep_name" > "$audit_tmp/dep-input" 2>/dev/null \\
+              && cmp -s "$audit_tmp/dep-input" "$checkout_root/$dep_name" \\
+              || { dep_link=0; dep_why="$dep_name differs between the tip and this checkout"; break; }
+          elif [ -e "$checkout_root/$dep_name" ]; then
+            dep_link=0
+            dep_why="$dep_name is in this checkout but not in the tip"
+            break
+          fi
+        done
+        if [ "$dep_link" -eq 1 ]; then
+          ln -s "$checkout_root/node_modules" "$wt/node_modules" || :
+        else
+          echo "› etymd audit: the tip's dependency inputs do not match this checkout's ($dep_why) — its node_modules is not linked; command claims that need an install resolve as unverifiable, skipped"
+        fi
+      fi
+      # --read-only-root: --no-ledger spares the LEDGER, not the scan cache — the engine
+      # still writes .etymd/cache/facts.json wherever a .etymd entry exists, and in a
+      # materialised tree that entry can be a tracked SYMLINK carrying the write outside
+      # the tree this gate built, onto files the developer owns. The tree is throwaway:
+      # nothing legitimate is ever written into it, so the audit runs under the engine's
+      # read-only-root contract — the shape any caller auditing a tree it must not modify
+      # needs.
+      echo "› etymd audit --no-ledger --read-only-root --fail-on ${failOn} (at $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip"), the pushed tip)"
+      # The audit itself runs with hooks neutralised too, through environment config set
+      # AFTER the run_gate scrub: the materialisation pinned its own git calls, but the
+      # audit spawns git children of its own — a diff that refreshes the index read-tree
+      # filled fires the pushed tree's post-index-change, the pushed commit's bytes at the
+      # pusher's permissions. Env config outranks the repository's own config for every git
+      # child the audit spawns, and /dev/null as hooksPath is the idiom the materialisation
+      # calls above already use; nothing is inherited from the caller, because the values
+      # are set after the scrub. Only hooksPath is pinned — the rest of the repo's config
+      # still reaches the audit unchanged.
+      if ! (cd "$wt" && PATH=$audit_path && export PATH && run_gate env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null "$etymd_bin" audit --no-ledger --read-only-root --fail-on ${failOn}); then
         exit 1
       fi
-      git -c core.hooksPath=/dev/null worktree remove --force "$wt" >/dev/null 2>&1 || exit 1
+      # The remove on the success path gets the shellcheck cleanup branch's own treatment:
+      # the checks passed, and a cleanup that fails anyway refuses the push NAMING the tree
+      # and the tip it audited, with git's stderr beside it — a bare nonzero exit after a
+      # green audit is a refusal nobody can act on. The refusal also names the remedy, not
+      # just the loss: the exit trap takes the scratch directory, but a worktree remove that
+      # failed leaves its registration under .git/worktrees, which nothing else in this hook
+      # mentions. git worktree list and git worktree prune are SAID to the user, never run
+      # here — the hook prunes nothing, for the reason the block comment gives (a prune would
+      # drop the registrations of the repo's other worktrees too). Run scrubbed like the
+      # materialisation: the trap's own remove (a silent best effort) hits the same hazard,
+      # and carries the source git dir as a flag for the same reason.
+      if ! run_gate git --git-dir="$src_git_dir" -c core.hooksPath=/dev/null worktree remove --force "$wt" >/dev/null 2> "$audit_tmp/remove.err"; then
+        echo "✗ etymd audit: could not remove the audited worktree $wt (tip $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip")) — cleanup failed after the audit passed; refusing the push; git's reason follows" >&2
+        cat "$audit_tmp/remove.err" >&2
+        echo "  git worktree list shows the leftover; git worktree prune clears its metadata" >&2
+        exit 1
+      fi
+      wt=""
     done
   ) || exit 1
 else
@@ -1231,25 +1960,31 @@ fi`
   return stampGenerated(`#!/usr/bin/env sh
 # etymd: correctness gate. Mirrors CI cheapest-first; blocks the push on any failure.
 
-${localHookCall("pre-push", true)}${runner}
+${prePushContentGatePreflight(selfBuild)}
+
+${runner}${localHookCall("pre-push", true, true)}
+
 ${body}${shellStep}
 ${auditStep}
 
 # Content screen, second pass — the WHOLE TREE rather than one diff. Catches anything committed
-# with --no-verify and anything a rebase or merge brought in from elsewhere. Advisory here (it
-# never blocks the push): the blocking decision belongs at commit time, where the fix is cheap.
-${contentGateResolution(selfBuild)}
-${gateDoor(
-  "pre-push",
-  "CONTENT_GATE",
-  "advisory screen",
-  contentScreenCall({
-    args: "--tree --advisory",
-    envVar: "CONTENT_GATE",
-    blocking: false,
-    indent: "  ",
-  }),
-)}
+# with --no-verify and anything a rebase or merge brought in from elsewhere. Advisory here: its
+# findings never block the push — the blocking decision belongs at commit time, where the fix
+# is cheap. The checker was resolved, and a broken override refused, at the top of this hook.
+if [ -x "$GATE" ]; then
+${contentScreenCall({
+  args: "--tree --advisory",
+  envVar: "CONTENT_GATE",
+  blocking: false,
+  indent: "  ",
+})}
+fi
+
+# A manual run (terminal stdin) reaches this line with every gate vacuous: no refs arrived,
+# so nothing was enumerated, checked or audited. The exit stays 0 — a hand run of the hook
+# is a wiring probe, not a verdict — but the transcript must not masquerade as a passed
+# push, so the last line says what a reader of a green manual run is actually holding.
+[ "\${manual_run:-0}" -eq 1 ] && echo "› manual run: no refs arrived on stdin — the shellcheck and audit gates checked nothing; this exit 0 carries no verdict"
 
 exit 0
 `)

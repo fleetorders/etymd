@@ -69,9 +69,11 @@ export {
   readLedger,
   writeLedger,
   reconcileLedger,
+  LEDGER_FORMAT,
   type Ledger,
   type LedgerEntry,
   type LedgerDiff,
+  type LedgerFormat,
 } from "./engine/ledger.js"
 export { instructionTruthLens } from "./lenses/instruction-truth/lens.js"
 export {

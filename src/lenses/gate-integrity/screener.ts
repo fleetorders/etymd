@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process"
+import { promises as fs } from "node:fs"
 import path from "node:path"
 import { promisify } from "node:util"
 
 import { hooksDirAbs } from "../../core/detect.js"
 import type { ProjectFacts } from "../../core/types.js"
-import { pathExists, readText } from "../../core/util.js"
+import { readText } from "../../core/util.js"
 
 const pExecFile = promisify(execFile)
 
@@ -33,6 +34,23 @@ export interface ScreenerProbe {
 }
 
 const HOOK_FILES = ["pre-commit", "pre-push", "commit-msg"] as const
+
+/**
+ * Is `root/dist/cli.js` the very process running this audit? The dev-build arm's one
+ * legitimate case. Compared through realpath on both sides: the running CLI is reached by
+ * whatever path the caller used, and the built file by the audited root.
+ */
+async function isSelfBuiltCli(root: string): Promise<boolean> {
+  const self = process.argv[1]
+  if (!self) return false
+  const built = path.join(root, "dist", "cli.js")
+  try {
+    return (await fs.realpath(built)) === (await fs.realpath(self))
+  } catch {
+    // The built file does not resolve (missing, or a dangling chain): not this process.
+    return false
+  }
+}
 
 /** The call the pack emits at every screening hook. Matching the CALL, not the resolution line. */
 const SCREEN_CALL_RE = /"\$GATE"\s+screen\b/
@@ -81,14 +99,22 @@ export async function probeScreener(root: string, facts: ProjectFacts): Promise<
   if (!hooks.length) return absent
 
   // The hook's own order: an explicit override, then the dev-build arm where the hook carries
-  // one, then whatever is on PATH.
+  // one, then whatever is on PATH. The dev-build arm is taken only when the built CLI it
+  // names IS the process doing this audit: the arm exists so a checkout of this tool's own
+  // repository screens with the build it stands in, and in that repository root/dist/cli.js
+  // and the running process are the same file. Any other tree carrying the arm's marker —
+  // a stale copy of the hook, or bytes crafted so the audit executes them — is audited, not
+  // trusted: executing root/dist/cli.js there would run the audited tree's own code with
+  // the auditor's permissions, the one thing this probe must never do. A forwarded branch
+  // cannot forge the equality, and a genuine clone of this repo merely probes the installed
+  // runner instead of the clone's build.
   let runner: string | null = null
   let source: ScreenerSource | null = null
   const override = process.env.CONTENT_GATE
   if (override) {
     runner = override
     source = "CONTENT_GATE"
-  } else if (devBuildArm && (await pathExists(path.join(root, "dist", "cli.js")))) {
+  } else if (devBuildArm && (await isSelfBuiltCli(root))) {
     runner = path.join(root, "dist", "cli.js")
     source = "dev-build"
   } else {
