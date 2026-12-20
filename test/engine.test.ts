@@ -111,6 +111,25 @@ describe("reconcileLedger", () => {
     ])
   })
 
+  it("a detail that mentions an excluded path is not that file's finding", () => {
+    // The failure being fixed: the outOfScope matcher read the finding id as a plain
+    // substring, so an exclusion held open any finding whose DETAIL merely mentioned the
+    // excluded path — a run that examined the file and resolved the finding still reported
+    // it as unexamined. The id's file field is matched exactly now, so only the excluded
+    // file's own findings are held.
+    const first = reconcileLedger(empty, [
+      f("instruction-truth/stale-path:README.md:docs/decisions.md"),
+      f("instruction-truth/stale-path:docs/decisions.md:upstream/gone.ts"),
+    ])
+    const second = reconcileLedger(first.ledger, [], "2026-01-02", ["docs/decisions.md"])
+    expect(second.diff.resolved.map((e) => e.id)).toEqual([
+      "instruction-truth/stale-path:README.md:docs/decisions.md",
+    ])
+    expect(second.diff.outOfScope.map((e) => e.id)).toEqual([
+      "instruction-truth/stale-path:docs/decisions.md:upstream/gone.ts",
+    ])
+  })
+
   it("dismissed findings never resurface in the visible set", () => {
     const withDismissed: Ledger = {
       version: 1,

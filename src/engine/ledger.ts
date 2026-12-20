@@ -94,13 +94,27 @@ export async function writeLedger(root: string, ledger: Ledger): Promise<void> {
 }
 
 /** A finding id names the file it came from: `<lens>/<class>:<file>[:<detail>]`. An
- * outOfScope entry is a file path (matched after the `:` that precedes the file), or
+ * outOfScope entry is a file path matched against the id's FILE field exactly, or
  * `class:file` to hold one finding class within a file the run otherwise examined — the
- * class sits after the lens's `/` in the id grammar, so that is where a class-qualified
- * entry matches (the marker-less decisions file holds its field checks only, so its
- * id-sequence findings still resolve). */
+ * class sits after the lens's `/` in the id grammar, so a class-qualified entry matches
+ * that class field together with the file field (the marker-less decisions file holds its
+ * field checks only, so its id-sequence findings still resolve). Matching is by FIELD,
+ * never by substring: a finding on another file whose detail merely MENTIONS the excluded
+ * path — a stale-path finding on README.md citing docs/decisions.md, under a
+ * docs/decisions.md exclusion — is that other file's finding, and holding it open as
+ * though nobody had looked would bury the examination and the fix the ledger exists to
+ * record. */
 function belongsToAny(id: string, paths: string[]): boolean {
-  return paths.some((p) => id.includes(`:${p}`) || id.includes(`/${p}`))
+  // <lens>/<class>:<file>[:<detail>] — the file sits between the first colon and the
+  // optional second; the class is the last `/`-segment of the lens/class field (lens ids
+  // carry no `/` of their own).
+  const first = id.indexOf(":")
+  const lensClass = first === -1 ? id : id.slice(0, first)
+  const tail = first === -1 ? "" : id.slice(first + 1)
+  const second = tail.indexOf(":")
+  const file = second === -1 ? tail : tail.slice(0, second)
+  const cls = lensClass.slice(lensClass.lastIndexOf("/") + 1)
+  return paths.some((p) => (p.includes(":") ? `${cls}:${file}` === p : file === p))
 }
 
 /**
