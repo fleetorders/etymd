@@ -592,8 +592,7 @@ async function firstLine(file: string): Promise<string> {
  * (bash5, zsh-5.9, ksh93) — and the walk strips the interpreter word's directory before
  * testing, so a multi-segment path merely CONTAINING a shell name (`…/bash5/wrapper`, whose
  * interpreter is `wrapper`) still does not count. */
-const SHELL_NAME =
-  /^(?:(?:ba|da|z)?sh|ksh|(?:mk|pdk|ok|lk)sh)(?:[0-9][^\s/]*|-[0-9][^\s/]*)?$/
+const SHELL_NAME = /^(?:(?:ba|da|z)?sh|ksh|(?:mk|pdk|ok|lk)sh)(?:[0-9][^\s/]*|-[0-9][^\s/]*)?$/
 
 /** The interpreter name a shebang line runs, as the generated classifier reads it: `#!`,
  * then words split on space runs (tabs and a trailing carriage return are spaces, and
