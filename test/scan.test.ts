@@ -391,6 +391,27 @@ describe("detectShellSurface — the executable surface package.json cannot see"
     expect(await detectShellSurface(dir, true)).toEqual({ scripts: 3 })
   })
 
+  it("counts the interpreter the gate's classifier reads through env's options and applet runners", async () => {
+    // The failure being fixed: the detector read the shebang with its own regex, whose env
+    // arm consumed an option's argument as the interpreter and never modeled an applet
+    // runner — #!/bin/busybox sh and #!/usr/bin/env -S /bin/bash -e classify into the
+    // gate's checked set but counted zero here, so a repo whose only scripts are these
+    // installed no ShellCheck step at all, the very step the gate's classifier would have
+    // run on them. The detector now runs the classifier's own token walk: env's flags and
+    // NAME=value settings are skipped (-u and its kin each take one argument), the word
+    // env hands past its options is read however it is spelled, and a busybox applet is
+    // the interpreter — a busybox running something else still does not count.
+    await write("bin/bb", "#!/bin/busybox sh\necho hi\n")
+    await write("bin/bbenv", "#!/usr/bin/env busybox sh\necho hi\n")
+    await write("bin/split", "#!/usr/bin/env -S /bin/bash -e\necho hi\n")
+    await write("bin/argflag", "#!/usr/bin/env -S -u HOME bash -e\necho hi\n")
+    await write("bin/notapplet", "#!/bin/busybox grep\nfoo\n")
+    await write("bin/plainenv", "#!/usr/bin/env node\n")
+    await initRepo()
+
+    expect(await detectShellSurface(dir, true)).toEqual({ scripts: 4 })
+  })
+
   it("counts only TRACKED files — an untracked or ignored script is not the repo's surface", async () => {
     await write("tracked.sh", "#!/bin/sh\nexit 0\n")
     await initRepo()
