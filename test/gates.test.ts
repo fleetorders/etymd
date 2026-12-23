@@ -3029,6 +3029,70 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     expect(body).not.toContain("audit-linked")
   })
 
+  const NPM_WORKSPACE = {
+    "package.json": '{"name":"demo","private":true,"workspaces":["packages/*"]}\n',
+  }
+  const PNPM_WORKSPACE = { "pnpm-workspace.yaml": "packages:\n  - packages/*\n" }
+  it.each([
+    {
+      name: "a workspace manifest edited past the tip",
+      files: { ...NPM_WORKSPACE, "packages/a/package.json": '{"name":"a"}\n' },
+      after: { "packages/a/package.json": '{"name":"a","dependencies":{"x":"1.0.0"}}\n' },
+      why: "packages/a/package.json differs between the tip and this checkout",
+    },
+    {
+      name: "a workspace the tip does not have",
+      files: { ...PNPM_WORKSPACE, "packages/a/package.json": '{"name":"a"}\n' },
+      after: { "packages/b/package.json": '{"name":"b"}\n' },
+      why: "packages/b/package.json is in this checkout but not in the tip",
+    },
+    {
+      name: "the workspace configuration itself",
+      files: PNPM_WORKSPACE,
+      after: { "pnpm-workspace.yaml": "packages:\n  - apps/*\n" },
+      why: "pnpm-workspace.yaml differs between the tip and this checkout",
+    },
+    {
+      name: "matching workspaces — still linked",
+      files: { ...NPM_WORKSPACE, "packages/a b/package.json": '{"name":"a"}\n' },
+      after: {},
+      why: null,
+    },
+    {
+      name: "a nested manifest outside any workspace — still linked",
+      files: { "test/fixture/package.json": '{"name":"fixture"}\n' },
+      after: { "test/fixture/package.json": '{"name":"fixture","version":"2.0.0"}\n' },
+      why: null,
+    },
+  ])("PINNED: the install is matched on workspace inputs: $name", async ({ files, after, why }) => {
+    // In a workspace the one install answers for every package's manifest, so a tip that differs
+    // only in a workspace manifest is still a tip this install was never made for.
+    await baseRepo()
+    for (const [rel, body] of Object.entries(files)) await write(rel, body)
+    await commitAll("chore: manifests")
+    await gates()
+    await fs.mkdir(path.join(dir, "node_modules", ".bin"), { recursive: true })
+    for (const [rel, body] of Object.entries(after)) await write(rel, body)
+    await stub(
+      "etymd",
+      '#!/bin/sh\n[ "$1" = "audit" ] && [ -e node_modules/.bin ] && echo audit-linked\nexit 0\n',
+    )
+    const env = {
+      ...process.env,
+      PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+    }
+    const { stdout } = await runPrePush(
+      env,
+      update("main", await revParse("HEAD"), await revParse("HEAD~1")),
+    )
+    expect(stdout).toContain("the pushed tip")
+    if (why === null) expect(stdout).toContain("audit-linked")
+    else {
+      expect(stdout).toContain(why)
+      expect(stdout).not.toContain("audit-linked")
+    }
+  })
+
   it("PINNED: a tree-planted etymd cannot be its own auditor — the tool is resolved outside the audited tree", async () => {
     // The audit runs with the materialised tree as its cwd, and the tool used to be invoked
     // by name from there: with a relative component on PATH, the pushed tree's own root
