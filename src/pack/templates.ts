@@ -1854,9 +1854,9 @@ if [ -n "$etymd_bin" ]; then
               # that content into push output and CI logs. The target is read once, then
               # absolute targets are refused and relative ones walked LEXICALLY from the
               # link own directory — dot-dot may climb, never past the audited root. The
-              # walk cannot be redirected mid-path: tracked ancestors were already refused
-              # as symlinks by the guard above, so no segment of the walk resolves through
-              # a link. An in-tree link still links; a link out of the tree refuses the push.
+              # walk reads the text only; a target that passes through ANOTHER link is
+              # resolved after the loop, once every link exists. An in-tree link still
+              # links; a link out of the tree refuses the push.
               link_target=\$(gate_git cat-file blob "\${meta##* }") || exit 1
               case \$link_target in
                 (/*)
@@ -1892,6 +1892,51 @@ if [ -n "$etymd_bin" ]; then
         echo "✗ etymd audit: could not materialise $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") for the audit — a tracked entry could not be written as its raw blob — refusing the push rather than certifying bytes this gate did not read" >&2
         exit 1
       fi
+      # Second look at the links, now that all of them exist: a target that passes through
+      # another tracked link climbs from where that link LANDS, which its text does not show.
+      # Each link is resolved the way the kernel does it, one component at a time, and one
+      # that leaves the tree refuses the push. The checkout's node_modules is linked in
+      # below, so a climb out of that path would land in the checkout, not in this tree: it
+      # is refused too (name folded, as for .etymd above). A chain past forty links reads
+      # nothing — the kernel gives up there — so it is left alone.
+      xargs -0 sh -c 'wt=$1; tab=$2; shift 2
+        escapes() {
+          echo "etymd: tracked symlink $1 resolves outside the audited tree — refusing the push rather than reading through it" >&2
+          exit 1
+        }
+        for record do
+          meta=\${record%%"$tab"*}
+          case \${meta%% *} in (120000) ;; (*) continue ;; esac
+          file=\${record#*"$tab"}
+          case $file in (*/*) walk=\${file%/*} ;; (*) walk=. ;; esac
+          rest=$(readlink "$wt/$file") || exit 1
+          hops=0
+          while [ -n "$rest" ]; do
+            seg=\${rest%%/*}
+            case $rest in (*/*) rest=\${rest#*/} ;; (*) rest= ;; esac
+            case $seg in
+              (""|.) ;;
+              (..)
+                case $(printf %s "$walk" | tr A-Z a-z) in
+                  (.) escapes "$file" ;;
+                  (node_modules|node_modules/*)
+                    [ -e "$wt/node_modules" ] || [ -L "$wt/node_modules" ] || escapes "$file" ;;
+                esac
+                case $walk in (*/*) walk=\${walk%/*} ;; (*) walk=. ;; esac ;;
+              (*)
+                case $walk in (.) step=$seg ;; (*) step=$walk/$seg ;; esac
+                if [ -L "$wt/$step" ]; then
+                  hops=$((hops + 1))
+                  [ "$hops" -le 40 ] || break
+                  link_target=$(readlink "$wt/$step") || exit 1
+                  case $link_target in (/*) escapes "$file" ;; esac
+                  rest=$link_target\${rest:+/$rest}
+                else
+                  walk=$step
+                fi ;;
+            esac
+          done
+        done' sh "$wt" "$tab" < "$audit_tmp/audit-entries" || exit 1
       # The checkout's installed binaries, linked in for the audit run (see the block
       # comment): any failure here only restores the skip-with-disclosure behaviour, never
       # blocks a push. The link is made only where the audit tree has no node_modules entry

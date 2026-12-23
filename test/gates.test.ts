@@ -3201,6 +3201,66 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     })
   })
 
+  it("PINNED: a link that leaves the tree through another tracked link refuses the push", async () => {
+    // Read by its text alone, a/b/up/../../../secret stays inside. But a/b/up is itself a link
+    // to the root, and dot-dot climbs from where a link LANDS, so the kernel reads three levels
+    // above the audited tree.
+    await baseRepo()
+    await gates()
+    const base = await revParse("HEAD")
+    await fs.mkdir(path.join(dir, "a", "b"), { recursive: true })
+    await fs.symlink("../..", path.join(dir, "a", "b", "up"))
+    await fs.symlink("a/b/up/../../../secret", path.join(dir, "escape"))
+    await commitAll("chore: chained links")
+    const env = await pushEnv()
+
+    await expect(
+      runPrePush(env, update("main", await revParse("HEAD"), base)),
+    ).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("escape resolves outside the audited tree"),
+    })
+  })
+
+  it("PINNED: a link that climbs out of the linked node_modules refuses the push", async () => {
+    // node_modules is linked in from the checkout after the tree is written, so dot-dot past it
+    // climbs into the checkout — untracked files included — not back into the audited tree.
+    await baseRepo()
+    await gates()
+    const base = await revParse("HEAD")
+    await fs.symlink("node_modules/pkg/../../untracked.txt", path.join(dir, "escape"))
+    await commitAll("chore: a link through the install")
+    const env = await pushEnv()
+
+    await expect(
+      runPrePush(env, update("main", await revParse("HEAD"), base)),
+    ).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("escape resolves outside the audited tree"),
+    })
+  })
+
+  it("links that stay inside the tree through other links still certify", async () => {
+    // Every shape the resolver walks and must let through: a chain, a climb that lands inside,
+    // a link into the install, a dangling link, and a loop (nothing can read through one).
+    await baseRepo()
+    await write("docs/deep/target.md", "# document\n")
+    await gates()
+    const base = await revParse("HEAD")
+    await fs.symlink("docs/deep", path.join(dir, "d"))
+    await fs.symlink("d/target.md", path.join(dir, "chain"))
+    await fs.symlink("d/../deep/target.md", path.join(dir, "climb"))
+    await fs.symlink("node_modules/pkg/index.js", path.join(dir, "dep"))
+    await fs.symlink("nowhere", path.join(dir, "dangling"))
+    await fs.symlink("loop-b", path.join(dir, "loop-a"))
+    await fs.symlink("loop-a", path.join(dir, "loop-b"))
+    await commitAll("chore: in-tree links")
+    const env = await pushEnv()
+
+    const { stdout } = await runPrePush(env, update("main", await revParse("HEAD"), base))
+    expect(stdout).toContain("the pushed tip")
+  })
+
   it("PINNED: an in-tree symlink still materialises and the push certifies", async () => {
     // The refusal is about leaving the audited tree, not about links: a relative target
     // that stays inside (a pointer at a tracked document) materialises faithfully and the
