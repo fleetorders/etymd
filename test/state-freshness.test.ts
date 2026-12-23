@@ -653,6 +653,24 @@ describe("state-freshness — id order and audit --fix", () => {
     })
   })
 
+  it.each([
+    ["a tab after the marks", "##\tAppendix"],
+    ["an empty heading", "##"],
+  ])("PINNED: %s still makes a section — a reorder may not drag it", async (_name, heading) => {
+    // Markdown separates the marks from the text with a space OR a tab, and lets a heading be
+    // empty. A section the scanner misses is body text of the entry above, and moves with it.
+    const text = `# Decisions\n\n${block(5, "five")}\n${heading}\n\nnotes\n\n${block(4, "four")}`
+    expect(normaliseDecisionOrder(text)).toEqual({
+      kind: "refused",
+      reason: expect.stringContaining(heading),
+    })
+  })
+
+  it("an entry whose id follows a tab or several spaces is an entry like any other", async () => {
+    const text = "# Decisions\n\n##\tD-002 second\n\n##   D-001 first\n"
+    expect(parseDecisionEntries(text).map((e) => e.id)).toEqual(["D-002", "D-001"])
+  })
+
   it("an indented ## D-NNN heading is an entry like any other", async () => {
     // The same tolerance, entry side: a renderer shows a two-space `## D-001` as a
     // heading, so the normaliser orders it rather than leaving it inside the block above.

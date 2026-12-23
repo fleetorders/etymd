@@ -119,6 +119,9 @@ function hasField(block: string, name: string): boolean {
   return new RegExp(`${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\s*]*:`).test(block)
 }
 
+const SECTION_RE = /^ {0,3}##(?=[ \t]|$)/
+const DECISION_HEADING_RE = /^ {0,3}##[ \t]+(D-(\d+))\b/
+
 /**
  * `## ` heading matches that sit OUTSIDE fenced code blocks — the one scanner the detector
  * and the normaliser both read. A `## D-…` line inside a fence is an EXAMPLE of a
@@ -133,7 +136,8 @@ function hasField(block: string, name: string): boolean {
  * rest of the file, so drift there reads as "no more headings" — never as phantom ones.
  * Headings carry Markdown's own indentation tolerance (up to three leading spaces): a
  * two-space `## Appendix` IS a section to a Markdown renderer, and a scanner that ignored
- * it let a reorder drag the appendix inside the entry it followed.
+ * it let a reorder drag the appendix inside the entry it followed. The marks end at a space, a
+ * tab or the line's end (an empty heading is one too), for the same reason.
  */
 function scanHeadingsAndFences(text: string): {
   headings: RegExpMatchArray[]
@@ -158,7 +162,7 @@ function scanHeadingsAndFences(text: string): {
       ) {
         fence = null
       }
-    } else if (!fence && /^ {0,3}## /.test(line[0])) out.push(line as RegExpMatchArray)
+    } else if (!fence && SECTION_RE.test(line[0])) out.push(line as RegExpMatchArray)
   }
   if (fence !== null) unterminated = fence.offset
   return { headings: out, unterminated }
@@ -174,7 +178,7 @@ export function parseDecisionEntries(text: string): DecisionEntry[] {
   const entries: DecisionEntry[] = []
   for (let i = 0; i < headings.length; i++) {
     const h = headings[i] as RegExpMatchArray
-    const m = /^ {0,3}## (D-(\d+))\b/.exec(h[0])
+    const m = DECISION_HEADING_RE.exec(h[0])
     if (!m) continue
     const offset = h.index ?? 0
     const start = offset + h[0].length
@@ -216,7 +220,7 @@ export function normaliseDecisionOrder(text: string): DecisionOrderResult {
   const sections: { start: number; end: number; id?: string; num?: number }[] = []
   for (let i = 0; i < headings.length; i++) {
     const h = headings[i] as RegExpMatchArray
-    const m = /^ {0,3}## (D-(\d+))\b/.exec(h[0])
+    const m = DECISION_HEADING_RE.exec(h[0])
     sections.push({
       start: h.index ?? 0,
       end:
