@@ -365,6 +365,66 @@ describe.skipIf(!existsSync(CLI))(
         `git config --file "${await fs.realpath(path.join(dir, ".git", "config"))}" core.bare false`,
       )
     })
+
+    /** Commit through the generated pre-commit with the given guard; resolves to the refusal. */
+    async function commitThroughSeam(guard: string): Promise<{ code: number; stderr: string }> {
+      const seam = path.join(dir, ".githooks", "pre-commit.local")
+      await fs.writeFile(seam, guard)
+      await fs.chmod(seam, 0o755)
+      return pExecFile("git", ["commit", "-q", "-m", "test: through the seam"], {
+        cwd: dir,
+        env: GIT_ENV,
+      }).then(
+        () => ({ code: 0, stderr: "" }),
+        (e: { code: number; stderr: string }) => ({ code: e.code, stderr: e.stderr }),
+      )
+    }
+
+    const headRef = async () =>
+      (await pExecFile("git", ["symbolic-ref", "-q", "HEAD"], { cwd: dir })).stdout.trim()
+
+    it("PINNED: a seam that switches branch at the same commit is refused, and the remedy switches back", async () => {
+      // The hash alone cannot see it: another branch at the same commit reads identical, and
+      // the commit then lands on a branch its author never chose.
+      await baseRepo()
+      await gates()
+      await write("work.txt", "staged\n")
+      await pExecFile("git", ["add", "work.txt"], { cwd: dir })
+      const before = await headRef()
+      const tip = await revParse("HEAD")
+      const refusal = await commitThroughSeam(
+        "#!/bin/sh\ngit branch other && git symbolic-ref HEAD refs/heads/other\n",
+      )
+      expect(refusal.code).toBe(1)
+      expect(refusal.stderr).toContain("changed the repository itself")
+      expect(refusal.stderr).toContain(`${before} → refs/heads/other`)
+      expect(await revParse("refs/heads/other")).toBe(tip)
+      const remedy = refusal.stderr.match(/restore: (git symbolic-ref .+)/)?.[1] ?? ""
+      expect(remedy).toBe(`git symbolic-ref HEAD '${before}'`)
+      await pExecFile("sh", ["-c", remedy], { cwd: dir })
+      expect(await headRef()).toBe(before)
+      const staged = await pExecFile("git", ["diff", "--cached", "--name-only"], { cwd: dir })
+      expect(staged.stdout.trim()).toBe("work.txt")
+    })
+
+    it("a seam that attaches a detached HEAD at the same commit is refused, and the remedy detaches it", async () => {
+      await baseRepo()
+      await gates()
+      const tip = await revParse("HEAD")
+      await pExecFile("git", ["checkout", "-q", "--detach"], { cwd: dir })
+      await write("work.txt", "staged\n")
+      await pExecFile("git", ["add", "work.txt"], { cwd: dir })
+      const refusal = await commitThroughSeam(
+        "#!/bin/sh\ngit branch other && git symbolic-ref HEAD refs/heads/other\n",
+      )
+      expect(refusal.code).toBe(1)
+      expect(refusal.stderr).toContain("<detached> → refs/heads/other")
+      const remedy = refusal.stderr.match(/restore: (git update-ref .+)/)?.[1] ?? ""
+      expect(remedy).toBe(`git update-ref --no-deref HEAD ${tip}`)
+      await pExecFile("sh", ["-c", remedy], { cwd: dir })
+      await expect(headRef()).rejects.toMatchObject({ code: 1 })
+      expect(await revParse("HEAD")).toBe(tip)
+    })
   },
 )
 

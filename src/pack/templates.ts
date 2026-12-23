@@ -396,8 +396,9 @@ fi`
  * and, where the hook's own steps allow it, runs scrubbed.
  */
 function seamTripwireRecord(): string {
-  return `  # Tripwire, first half: the repository's identity — core.bare, HEAD, the common config's
-  # bytes — recorded before the guard runs. A repo-owned guard may CHECK anything; changing the
+  return `  # Tripwire, first half: the repository's identity — core.bare, HEAD (the commit AND the
+  # branch it names: two branches at one commit share a hash), the common config's bytes —
+  # recorded before the guard runs. A repo-owned guard may CHECK anything; changing the
   # repository itself is the one damage this hook must not let through silently, whatever the
   # cause. The reads run with the hook's own environment, deliberately unscrubbed: they must
   # see THIS repository even when the hook's cwd reaches it only through GIT_DIR, and they
@@ -409,7 +410,8 @@ function seamTripwireRecord(): string {
     (*) trip_cfg="$PWD/$trip_cfg" ;;
   esac
   trip_bare=$(git config --file "$trip_cfg" core.bare 2>/dev/null || true)
-  trip_head=$(git rev-parse HEAD 2>/dev/null || true)
+  trip_ref=$(git symbolic-ref -q HEAD 2>/dev/null || true)
+  trip_head=$(git rev-parse --verify -q HEAD 2>/dev/null || true)
   trip_hash=$(git hash-object "$trip_cfg" 2>/dev/null || true)`
 }
 
@@ -423,9 +425,10 @@ function seamTripwireCompare(hook: string): string {
   # (once core.bare reads true, even git status declines), so the remedies are given in the
   # --file form that still runs.
   trip_bare_after=$(git config --file "$trip_cfg" core.bare 2>/dev/null || true)
-  trip_head_after=$(git rev-parse HEAD 2>/dev/null || true)
+  trip_ref_after=$(git symbolic-ref -q HEAD 2>/dev/null || true)
+  trip_head_after=$(git rev-parse --verify -q HEAD 2>/dev/null || true)
   trip_hash_after=$(git hash-object "$trip_cfg" 2>/dev/null || true)
-  if [ "$trip_bare" != "$trip_bare_after" ] || [ "$trip_head" != "$trip_head_after" ] || [ "$trip_hash" != "$trip_hash_after" ]; then
+  if [ "$trip_bare" != "$trip_bare_after" ] || [ "$trip_ref" != "$trip_ref_after" ] || [ "$trip_head" != "$trip_head_after" ] || [ "$trip_hash" != "$trip_hash_after" ]; then
     echo "✗ etymd: the repo-owned guard .githooks/${hook}.local changed the repository itself — a guard may check the repo, never rewrite it; refusing" >&2
     if [ "$trip_bare" != "$trip_bare_after" ]; then
       echo "  core.bare: '\${trip_bare:-<unset>}' → '\${trip_bare_after:-<unset>}'" >&2
@@ -433,6 +436,15 @@ function seamTripwireCompare(hook: string): string {
         echo "  restore: git config --file \\"$trip_cfg\\" core.bare $trip_bare" >&2
       else
         echo "  restore: git config --file \\"$trip_cfg\\" --unset core.bare" >&2
+      fi
+    fi
+    if [ "$trip_ref" != "$trip_ref_after" ]; then
+      echo "  HEAD names another branch: \${trip_ref:-<detached>} → \${trip_ref_after:-<detached>}" >&2
+      # Both forms rewrite HEAD alone; the index and the files stay as they are.
+      if [ -n "$trip_ref" ]; then
+        echo "  restore: git symbolic-ref HEAD '$trip_ref'" >&2
+      else
+        echo "  restore: git update-ref --no-deref HEAD $trip_head" >&2
       fi
     fi
     if [ "$trip_head" != "$trip_head_after" ]; then
