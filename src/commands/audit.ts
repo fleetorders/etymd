@@ -85,7 +85,9 @@ async function applyMechanicalFixes(
       // writes those replacement characters back over them, and the changed-while-fixing
       // check below compares two equally-lossy decodes and blesses the corruption. A record
       // that is not UTF-8 needs a human, not a reorder that mangles it.
-      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+      // ignoreBOM KEEPS a leading byte-order mark in the text (the default drops it), so what
+      // is written back is what was read.
+      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)
     } catch {
       notes.push(`  ? ${file} is not valid UTF-8 — left alone`)
       continue
@@ -110,8 +112,9 @@ async function applyMechanicalFixes(
       // and this point would be erased by the rename — the comparison catches it, the fix
       // is refused (re-run takes the new text), and the temp copy is removed. The residual
       // window is the width of the rename itself, never the sort or the write.
-      const nowText = await fs.readFile(absReal, "utf8").catch(() => null)
-      if (nowText !== text) {
+      // Bytes, not decoded text: two different files can decode to one string.
+      const nowBytes = await fs.readFile(absReal).catch(() => null)
+      if (nowBytes === null || !nowBytes.equals(bytes)) {
         await fs.rm(tmp, { force: true })
         notes.push(`  ? ${file} changed while the fix was computed — left alone; re-run`)
         continue

@@ -620,6 +620,20 @@ describe("state-freshness — id order and audit --fix", () => {
     expect(await fs.readFile(path.join(dir, "DECISIONS.md"))).toEqual(raw)
   })
 
+  it("PINNED: a byte-order mark survives the reorder — the fix writes back every byte it read", async () => {
+    // A decoder that drops the mark hands the sort a text that is not the file: the
+    // changed-while-fixing check then refuses every run, naming a race that never happened.
+    await gitAt(null, ["init", "-q"])
+    const text = `\uFEFF# Decisions\n\n${block(501, "one")}${block(500, "two")}`
+    await write("DECISIONS.md", text)
+    await commitAll("decisions", "2026-11-01T10:00:00Z")
+
+    await runAuditCommand({ cwd: dir, fix: true })
+    expect(await fs.readFile(path.join(dir, "DECISIONS.md"), "utf8")).toBe(
+      `\uFEFF# Decisions\n\n${block(500, "two")}${block(501, "one")}`,
+    )
+  })
+
   it("refuses a file whose D-entries have a non-decision ## section between them", async () => {
     const text = `# Decisions\n\n${block(4, "four")}\n## Appendix\n\nnotes\n\n${block(5, "five")}`
     expect(normaliseDecisionOrder(text)).toEqual({
