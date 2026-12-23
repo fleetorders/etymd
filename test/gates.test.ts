@@ -867,7 +867,22 @@ exit 23
         "",
       ].join("\n"),
     )
-    const env = await stubEnv()
+    // The hook's scratch root lives in a directory this test owns, under the fixture, so the
+    // fixture's own teardown is the only cleanup. Through a stub, because macOS mktemp answers
+    // a bare -d from the per-user temp directory whatever TMPDIR says. The space in the name is
+    // on purpose: a path read back out of the message must survive one.
+    const scratch = path.join(dir, "hook scratch")
+    await fs.mkdir(scratch)
+    await stub(
+      "mktemp",
+      [
+        "#!/bin/sh",
+        '[ "$*" = "-d" ] && exec /usr/bin/mktemp -d "$HOOK_SCRATCH/root.XXXXXX"',
+        'exec /usr/bin/mktemp "$@"',
+        "",
+      ].join("\n"),
+    )
+    const env = await stubEnv({ HOOK_SCRATCH: scratch })
 
     const failure = await runPrePush(
       env,
@@ -881,12 +896,14 @@ exit 23
     expect(failure.code).toBe(1)
     expect(failure.stderr).toContain("could not remove the checked tree")
     expect(failure.stderr).toContain("the tree is left in place for removal by hand")
-    const residue = failure.stderr.match(/could not remove the checked tree (\S+)/)?.[1] ?? ""
+    const residue =
+      failure.stderr.match(/could not remove the checked tree (.+) — cleanup/)?.[1] ?? ""
     expect(residue).not.toBe("")
     expect(existsSync(residue)).toBe(true)
-    // The scratch root survived with the tree (the trap was cleared, not re-aimed); take
-    // both out so the run leaves nothing behind in TMPDIR.
-    await fs.rm(path.dirname(residue), { recursive: true, force: true })
+    // The scratch root survived with the tree (the trap was cleared, not re-aimed). Nothing is
+    // deleted by a name read out of the message: a misread name would delete someone else's
+    // directory. Both sit under the fixture, whose teardown takes them.
+    expect(residue.startsWith(scratch + path.sep)).toBe(true)
   })
 })
 
