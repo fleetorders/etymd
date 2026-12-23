@@ -425,6 +425,32 @@ describe.skipIf(!existsSync(CLI))(
       await expect(headRef()).rejects.toMatchObject({ code: 1 })
       expect(await revParse("HEAD")).toBe(tip)
     })
+
+    it("PINNED: the remedy for a moved HEAD keeps the staged and unstaged work it was refused over", async () => {
+      // The refusal arrives in the middle of a commit, so the tree holds exactly the work no
+      // reflog knows about. A remedy that resets the files destroys what the hook protected.
+      await baseRepo()
+      await write("tracked.txt", "one\n")
+      await commitAll("chore: tracked")
+      await gates()
+      await write("staged.txt", "staged\n")
+      await pExecFile("git", ["add", "staged.txt"], { cwd: dir })
+      await write("tracked.txt", "one\nunstaged edit\n")
+      const tip = await revParse("HEAD")
+      const refusal = await commitThroughSeam(
+        '#!/bin/sh\ngit update-ref HEAD "$(git rev-parse HEAD~1)"\n',
+      )
+      expect(refusal.code).toBe(1)
+      expect(refusal.stderr).toContain("HEAD moved")
+      expect(refusal.stderr).not.toContain("--hard")
+      const remedy = refusal.stderr.match(/restore: (git update-ref .+)/)?.[1] ?? ""
+      expect(remedy).toBe(`git update-ref HEAD ${tip}`)
+      await pExecFile("sh", ["-c", remedy], { cwd: dir })
+      expect(await revParse("HEAD")).toBe(tip)
+      expect(await fs.readFile(path.join(dir, "tracked.txt"), "utf8")).toBe("one\nunstaged edit\n")
+      const staged = await pExecFile("git", ["diff", "--cached", "--name-only"], { cwd: dir })
+      expect(staged.stdout.trim()).toBe("staged.txt")
+    })
   },
 )
 

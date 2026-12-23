@@ -59,7 +59,14 @@ if [ -x "$LOCAL" ]; then
       fi
     fi
     if [ "$trip_head" != "$trip_head_after" ]; then
-      echo "  HEAD moved: ${trip_head:-<unborn>} → ${trip_head_after:-<unborn>}; git reflog holds the history and git reset --hard <sha> restores (after core.bare, if both moved)" >&2
+      echo "  HEAD moved: ${trip_head:-<unborn>} → ${trip_head_after:-<unborn>}; git reflog holds the history" >&2
+      # Never a reset that rewrites files: this refusal lands in the middle of a commit or a
+      # push, and the staged and unstaged edits it finds are in no reflog. update-ref moves the
+      # branch back and touches nothing else. An unborn branch has no commit to go back to.
+      if [ -n "$trip_head" ]; then
+        echo "  restore: git update-ref HEAD $trip_head" >&2
+        echo "  (after the restores above, if any; it keeps staged and unstaged work — read git status before committing again)" >&2
+      fi
     fi
     if [ "$trip_hash" != "$trip_hash_after" ]; then
       echo "  the repository config \"$trip_cfg\" changed (hash $trip_hash → $trip_hash_after); review it with git config --file \"$trip_cfg\" --list" >&2
@@ -87,4 +94,4 @@ elif [ -n "${CONTENT_GATE:-}" ]; then
 fi
 
 exit 0
-# etymd:generated pack-v52 d96d8b91e788c981
+# etymd:generated pack-v53 50ee590dd7e30307
