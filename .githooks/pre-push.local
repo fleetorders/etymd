@@ -8,4 +8,20 @@ if [ -n "$COMMON_DIR" ] && [ -x "$COMPANION" ]; then
   "$COMPANION" "$@" || exit 1
 fi
 
+# The suite that follows needs a built dist/cli.js. Without one, the tests that drive the built
+# CLI skip — quietly — and the audit step falls back to the installed etymd, which may not know
+# this branch's flags. `npm ci` builds it through `prepare`, but a checkout that got its
+# packages another way (a linked worktree, an install with scripts skipped) has none, and its
+# push suite then goes red for a reason that is not in the code. This guard runs first, so it
+# builds: only when the build is missing, or older than what it is built from. A failed build
+# refuses the push — a suite that could not run is not a green one. The generated hook chose
+# its advisory screener above the point this runs, so on a checkout with neither a build nor an
+# installed etymd that one screen first runs on the next push.
+BUILD=./dist/cli.js
+STALE=$(find src tsup.config.ts -newer "$BUILD" -print 2>/dev/null | head -n 1)
+if [ ! -f "$BUILD" ] || [ -n "$STALE" ]; then
+  echo "› npm run build (dist/cli.js is missing or older than its sources)"
+  npm run build || exit 1
+fi
+
 exit 0

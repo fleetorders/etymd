@@ -119,13 +119,66 @@ function hasField(block: string, name: string): boolean {
   return new RegExp(`${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\s*]*:`).test(block)
 }
 
+const SECTION_RE = /^ {0,3}##(?=[ \t]|$)/
+const DECISION_HEADING_RE = /^ {0,3}##[ \t]+(D-(\d+))\b/
+
+/**
+ * `## ` heading matches that sit OUTSIDE fenced code blocks — the one scanner the detector
+ * and the normaliser both read. A `## D-…` line inside a fence is an EXAMPLE of a
+ * decision, not one: counting it produced phantom entries, and a repair that cut the file
+ * on the fence's example heading split the fence and promoted the example to a real
+ * decision. A fence opens with a line of three or more backticks or tildes (up to three
+ * leading spaces; an info string may follow an OPENER only) and closes on the next line of
+ * the SAME character and at least the SAME length with nothing else on it — the delimiter
+ * and its length are tracked from the opening line, because a toggle that flips on any
+ * fence-looking line closed a four-backtick fence on three backticks (the example inside
+ * leaked out as headings) and never knew tilde fences at all. An unclosed fence fences the
+ * rest of the file, so drift there reads as "no more headings" — never as phantom ones.
+ * Headings carry Markdown's own indentation tolerance (up to three leading spaces): a
+ * two-space `## Appendix` IS a section to a Markdown renderer, and a scanner that ignored
+ * it let a reorder drag the appendix inside the entry it followed. The marks end at a space, a
+ * tab or the line's end (an empty heading is one too), for the same reason.
+ */
+function scanHeadingsAndFences(text: string): {
+  headings: RegExpMatchArray[]
+  /** Offset of the opener of a fence never closed, or null when every fence closed. */
+  unterminated: number | null
+} {
+  const out: RegExpMatchArray[] = []
+  let fence: { char: string; len: number; offset: number } | null = null
+  let unterminated: number | null = null
+  for (const line of text.matchAll(/^.*$/gm)) {
+    const m = /^ {0,3}(`{3,}|~{3,})/.exec(line[0])
+    if (m) {
+      const chars = m[1] as string
+      if (fence === null) {
+        fence = { char: chars[0] as string, len: chars.length, offset: line.index ?? 0 }
+      } else if (
+        // A closer must be the same character, at least as long as the opener, and carry no
+        // info string — a ```sh line inside an open four-backtick fence is content, not a close.
+        chars[0] === fence.char &&
+        chars.length >= fence.len &&
+        /^ {0,3}(`{3,}|~{3,})[ \t]*$/.test(line[0])
+      ) {
+        fence = null
+      }
+    } else if (!fence && SECTION_RE.test(line[0])) out.push(line as RegExpMatchArray)
+  }
+  if (fence !== null) unterminated = fence.offset
+  return { headings: out, unterminated }
+}
+
+function headingsOutsideFences(text: string): RegExpMatchArray[] {
+  return scanHeadingsAndFences(text).headings
+}
+
 /** Shared with instruction-truth, which resolves state-doc decision references against these ids. */
 export function parseDecisionEntries(text: string): DecisionEntry[] {
-  const headings = [...text.matchAll(/^## .*$/gm)]
+  const headings = headingsOutsideFences(text)
   const entries: DecisionEntry[] = []
   for (let i = 0; i < headings.length; i++) {
     const h = headings[i] as RegExpMatchArray
-    const m = /^## (D-(\d+))\b/.exec(h[0])
+    const m = DECISION_HEADING_RE.exec(h[0])
     if (!m) continue
     const offset = h.index ?? 0
     const start = offset + h[0].length
@@ -133,6 +186,125 @@ export function parseDecisionEntries(text: string): DecisionEntry[] {
     entries.push({ id: m[1] as string, num: Number(m[2]), block: text.slice(start, end), offset })
   }
   return entries
+}
+
+/** One whole-block move the normaliser made: `from`/`to` are 1-based positions among the
+ * file's `## D-NNN` entries, before and after. */
+export interface DecisionOrderMove {
+  id: string
+  from: number
+  to: number
+}
+
+export type DecisionOrderResult =
+  | { kind: "fixed"; text: string; moves: DecisionOrderMove[] }
+  | { kind: "clean" }
+  | { kind: "refused"; reason: string }
+
+/**
+ * Put a decisions file's `## D-NNN` blocks into id order by moving whole blocks — no word,
+ * no id, no heading changed, only their order (`audit --fix` calls this; appends that land
+ * out of order are exactly the case it exists for). The rewrite is byte-exact per block:
+ * the file is cut on its `## ` headings and reassembled from the same slices, so nothing
+ * outside the ordering is touched.
+ *
+ * Refused, not guessed, where order alone cannot decide: a non-decision `## ` section
+ * sitting BETWEEN D-entries has no unambiguous home once the entries move (it may document
+ * the neighbour it follows), so the file is left alone with the reason named. Sections after
+ * the LAST D-entry stay last — they are appendix material, not interleaved. Duplicate ids
+ * stay adjacent in their current relative order (a stable sort): renaming ids is a different
+ * repair than ordering them, and `--fix` must never make it implicitly.
+ */
+export function normaliseDecisionOrder(text: string): DecisionOrderResult {
+  const { headings, unterminated } = scanHeadingsAndFences(text)
+  const sections: { start: number; end: number; id?: string; num?: number }[] = []
+  for (let i = 0; i < headings.length; i++) {
+    const h = headings[i] as RegExpMatchArray
+    const m = DECISION_HEADING_RE.exec(h[0])
+    sections.push({
+      start: h.index ?? 0,
+      end:
+        i + 1 < headings.length
+          ? ((headings[i + 1] as RegExpMatchArray).index ?? text.length)
+          : text.length,
+      id: m?.[1],
+      num: m ? Number(m[2]) : undefined,
+    })
+  }
+  const firstD = sections.findIndex((s) => s.id !== undefined)
+  if (firstD === -1) return { kind: "clean" }
+  const lastD = sections.reduce((acc, s, i) => (s.id !== undefined ? i : acc), -1)
+  // A non-D section between D-entries: moving the entries around it would move it too, or
+  // strand it beside a new neighbour it never described — refuse and name it.
+  const interleaved = sections.slice(firstD, lastD + 1).find((s) => s.id === undefined)
+  if (interleaved) {
+    const heading = text.slice(interleaved.start, text.indexOf("\n", interleaved.start))
+    return {
+      kind: "refused",
+      reason: `a non-decision section (${heading.trim()}) sits between D-entries — the blocks cannot be reordered around it unambiguously; move it by hand`,
+    }
+  }
+  // The format marker's POSITION is semantic: it binds field requirements to the entries at
+  // or after it, so a marker living inside the movable span (typically inside the entry
+  // that declared the format) changes which entries are bound the moment the blocks move —
+  // a reorder would silently exempt entries the file meant to govern. Only a marker in the
+  // prelude or the trailing sections keeps its relation to every entry under reordering.
+  const marker = MARKER_RE.exec(text)
+  if (marker) {
+    const at = marker.index ?? 0
+    const firstStart = sections[firstD]?.start ?? 0
+    const lastEnd = sections[lastD]?.end ?? text.length
+    if (at >= firstStart && at < lastEnd) {
+      return {
+        kind: "refused",
+        reason: `the ${DECISIONS_FORMAT_MARKER} marker sits between D-entries — reordering would move it across entries it governs (field requirements bind by position); move it by hand`,
+      }
+    }
+  }
+  const order = sections
+    .map((s, i) => ({ i, num: s.num as number }))
+    .filter((s) => sections[s.i]?.id !== undefined)
+  const sorted = [...order].sort((a, b) => a.num - b.num) // Array.sort is stable: duplicates keep file order
+  if (order.every((s, idx) => s.i === sorted[idx]?.i)) return { kind: "clean" }
+  // A fence left open sits in the LAST section the scanner shows (it hides every heading
+  // after its opener). While that section stays last, the open end faces only the file's
+  // end; moved earlier, it fences off the headings that land after it — a "repair" that
+  // reports success and leaves the file parsing as fewer decisions than before. Refuse
+  // unless the entry holding the unclosed fence keeps the final position.
+  if (unterminated !== null) {
+    const holder = sections.findIndex((s) => unterminated >= s.start && unterminated < s.end)
+    const staysLast = holder !== -1 && sorted.length > 0 && sorted[sorted.length - 1]?.i === holder
+    if (holder !== -1 && sections[holder]?.id !== undefined && !staysLast) {
+      return {
+        kind: "refused",
+        reason: `the entry ${sections[holder]?.id} ends inside an unterminated code fence — moved earlier, the open fence would hide the entries after it; close the fence by hand`,
+      }
+    }
+  }
+  const prelude = text.slice(0, sections[firstD]?.start)
+  // Rebuilt in final order — the sorted D-sections, then the trailing sections — with one
+  // newline-separator rule: a file whose LAST block has no final newline merges into the
+  // next heading the moment it moves earlier (its final word runs directly into the next
+  // `## `), so every section that no longer sits last is separated explicitly. Sections
+  // keep their bytes otherwise; the last slice keeps its missing newline if it stays last.
+  const ordered = [
+    ...sorted.map((s) => sections[s.i] as { start: number; end: number }),
+    ...sections.slice(lastD + 1),
+  ]
+  let rebuilt = prelude
+  for (let i = 0; i < ordered.length; i++) {
+    const sec = ordered[i] as { start: number; end: number }
+    let slice = text.slice(sec.start, sec.end)
+    if (i + 1 < ordered.length && slice !== "" && !slice.endsWith("\n")) slice += "\n"
+    rebuilt += slice
+  }
+  const moves: DecisionOrderMove[] = order
+    .map((s, idx) => {
+      const to = sorted.findIndex((t) => t.i === s.i)
+      return to === idx ? null : { id: sections[s.i]?.id as string, from: idx + 1, to: to + 1 }
+    })
+    .filter((m): m is DecisionOrderMove => m !== null)
+  return { kind: "fixed", text: rebuilt, moves }
 }
 
 /**
@@ -146,8 +318,30 @@ function checkIdSequence(file: string, entries: DecisionEntry[]): Finding[] {
 
   const seen = new Map<number, DecisionEntry>()
   const duplicated = new Set<number>()
+  const flaggedOrder = new Set<string>()
   let prev: DecisionEntry | undefined
   for (const entry of entries) {
+    // Order is checked on EVERY entry, duplicates included: the old shape ran the order
+    // check only on a num's first occurrence, so a descending DUPLICATE (D-001, D-002,
+    // D-001) reported the collision but never the disorder — and `audit --fix`, which
+    // collects its files from id-order findings, left the file exactly as it was. The
+    // stable sort behind --fix already keeps duplicate ids adjacent, so ordering and
+    // renaming stay separate repairs, each reported on its own.
+    if (prev && entry.num < prev.num && !flaggedOrder.has(entry.id)) {
+      flaggedOrder.add(entry.id)
+      findings.push({
+        id: `${LENS_ID}/id-order:${file}:${entry.id}`,
+        lens: LENS_ID,
+        tier: "gap",
+        claim: `${file} lists ${entry.id} after ${prev.id} — ids out of append order`,
+        evidence: [`${file}: ${prev.id} precedes ${entry.id}`],
+        why: "An append-only record reads in id order; out-of-order ids make the newest decision hard to find and the next id hard to pick.",
+        action: `Move the whole block into id order, changing no word and no id (\`etymd audit --fix\` does this mechanically).`,
+        effort: "S",
+        confidence: "high",
+      })
+    }
+    prev = entry
     if (seen.has(entry.num)) {
       if (!duplicated.has(entry.num)) {
         duplicated.add(entry.num)
@@ -165,20 +359,6 @@ function checkIdSequence(file: string, entries: DecisionEntry[]): Finding[] {
       }
     } else {
       seen.set(entry.num, entry)
-      if (prev && entry.num < prev.num) {
-        findings.push({
-          id: `${LENS_ID}/id-order:${file}:${entry.id}`,
-          lens: LENS_ID,
-          tier: "gap",
-          claim: `${file} lists ${entry.id} after ${prev.id} — ids out of append order`,
-          evidence: [`${file}: ${prev.id} precedes ${entry.id}`],
-          why: "An append-only record reads in id order; out-of-order ids make the newest decision hard to find and the next id hard to pick.",
-          action: `Rename the out-of-order entry into sequence (next free id: D-${String(nextFree).padStart(3, "0")}).`,
-          effort: "S",
-          confidence: "high",
-        })
-      }
-      prev = entry
     }
   }
   return findings
@@ -362,7 +542,18 @@ export const stateFreshnessLens: Lens = {
         disclosures.push(
           `${a.path} carries no \`${DECISIONS_FORMAT_MARKER}\` marker — format checks skipped (forward-only, never retroactive); id-sequence checks still ran.`,
         )
-        outOfScope.push(a.path)
+        // Coverage is tracked per CLASS, not per file: the id-sequence checks above ran on
+        // exactly this file, so their findings were looked at and may resolve (filing the
+        // whole file as unexamined held every id-order finding open forever — a --fix that
+        // reordered the file reported an empty resolved set). But the field checks did NOT
+        // run, and their tracked findings must not resolve as "fixed" by the removal of the
+        // marker that asked for them — so each field class is held by a class-qualified key
+        // that matches only its own findings, never the id-sequence ones.
+        outOfScope.push(
+          `field-missing:${a.path}`,
+          `scope-missing:${a.path}`,
+          `revisit-due:${a.path}`,
+        )
         continue
       }
       for (const problem of format.problems) disclosures.push(`${a.path}: ${problem}`)
