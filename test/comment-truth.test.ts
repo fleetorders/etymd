@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
 import { scanProject } from "../src/core/scan.js"
+import { git } from "../src/core/util.js"
 import type { LensContext, LensReport } from "../src/engine/finding.js"
 import { commentTruthLens } from "../src/lenses/comment-truth.js"
 import { commentStyleFor, extractComments } from "../src/lenses/instruction-truth/comments.js"
@@ -933,5 +934,24 @@ describe("the comment skip rules read what the words say", () => {
     const report = await runComments()
     expect(ids(report)).toEqual(["comment-truth/stale-path:src/seo.ts:cart/checkout/order"])
     expect(report.disclosures.join("\n")).not.toMatch(/cut by a line wrap/)
+  })
+})
+
+describe("enumeration", () => {
+  it("examines a tree whose index listing overruns the default cap on a child's output", async () => {
+    // The defect this pins: the shared git helper ran under Node's default 1 MiB cap, so a tree
+    // of some fifteen thousand files had its `git ls-files` killed, and this lens answered "git
+    // ls-files failed" on every large repository while the small fixtures stayed green. The
+    // paths are long so the listing crosses the cap with few files, which keeps the test quick.
+    const deep = path.join(dir, "src", "d".repeat(200), "e".repeat(200))
+    await fs.mkdir(deep, { recursive: true })
+    for (let i = 0; i < 1800; i++) {
+      await fs.writeFile(path.join(deep, "f".repeat(200) + i + ".ts"), "const x = 1\n", "utf8")
+    }
+    await gitStage()
+    const listed = await git(dir, ["ls-files", "-z"])
+    expect(listed?.split("\0").filter(Boolean)).toHaveLength(1800)
+    const report = await runComments()
+    expect(report.status).not.toBe("skipped")
   })
 })

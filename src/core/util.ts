@@ -58,10 +58,21 @@ export async function isExecutable(p: string): Promise<boolean | null> {
   }
 }
 
-/** Run git in a repo, returning trimmed stdout or null on any failure (never throws). */
+/** Run git in a repo, returning trimmed stdout or null on any failure (never throws).
+ *
+ * A listing grows with its repository: `git ls-files -z` is about 70 bytes a path, so a tree of
+ * some fifteen thousand files already overruns the 1 MiB Node caps a child's output at by
+ * default. The overrun kills the child, and the kill reads as "git did not answer" — a lens or
+ * a screen retires on every large repository while the small fixtures stay green. Measured on a
+ * 1,800-file tree of long paths (1,104,090 bytes): refused under the default, listed below. The
+ * bound stays a guard against a runaway child, not a ceiling on repository size. */
 export async function git(root: string, args: string[]): Promise<string | null> {
   try {
-    const { stdout } = await pExecFile("git", args, { cwd: root, timeout: 4000 })
+    const { stdout } = await pExecFile("git", args, {
+      cwd: root,
+      timeout: 4000,
+      maxBuffer: 256 * 1024 * 1024,
+    })
     return stdout.trim()
   } catch {
     return null
