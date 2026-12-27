@@ -5,7 +5,11 @@
 # permanently published as any file. No-op where no checker is installed.
 #
 # Bypass, with a reason: git commit --no-verify
-GATE="${COMMIT_MSG_GATE:-$(command -v etymd || true)}"
+GATE="${COMMIT_MSG_GATE:-etymd}"
+case "$GATE" in
+  (*/*) ;;
+  (*) GATE=$(command -v -- "$GATE" 2>/dev/null || true) ;;
+esac
 if [ -x "$GATE" ]; then
   if ! "$GATE" screen --message "$1"; then
     "$GATE" screen --help >/dev/null 2>&1 ||
@@ -13,7 +17,8 @@ if [ -x "$GATE" ]; then
     exit 1
   fi
 elif [ -n "${COMMIT_MSG_GATE:-}" ]; then
-  echo "commit-msg: COMMIT_MSG_GATE is set but not usable: $GATE — point it at an executable checker that understands 'screen', or unset it (message screen refused)" >&2
+  echo "commit-msg: COMMIT_MSG_GATE is set but not usable: $COMMIT_MSG_GATE — point it at an executable checker that understands 'screen', or unset it (message screen refused)" >&2
+  [ -n "$GATE" ] || echo "  a bare name is looked up on PATH, and this one is not there" >&2
   exit 1
 fi
 
@@ -112,4 +117,4 @@ if [ -x "$LOCAL" ]; then
 fi
 
 exit 0
-# etymd:generated pack-v55 6fa25a55b1aa7e43
+# etymd:generated pack-v56 4154f604d2ae29c2

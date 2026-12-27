@@ -2517,7 +2517,7 @@ describe.skipIf(!existsSync(CLI))(
       // Every hook that resolves a screener, not just the one the failure was noticed at.
       for (const rel of [".githooks/pre-commit", ".githooks/pre-push"]) {
         const hook = await fs.readFile(path.join(dir, rel), "utf8")
-        expect(hook, rel).toContain('GATE="${CONTENT_GATE:-$(command -v etymd || true)}"')
+        expect(hook, rel).toContain('GATE="${CONTENT_GATE:-etymd}"')
         expect(hook, rel).not.toContain("dist/cli.js")
       }
     })
@@ -2837,6 +2837,76 @@ describe.skipIf(!existsSync(CLI))("etymd gates — a set-but-unusable override r
     const cm = await door(".githooks/commit-msg", [msg], msgEnv)
     expect(cm.code).toBe(1)
     expect(cm.stderr).toContain("commit-msg: COMMIT_MSG_GATE is set but not usable")
+  })
+
+  it("PINNED: an override given as a bare name is looked up on PATH, in all three hooks", async () => {
+    // Pack 56. `CONTENT_GATE=etymd` is the same name the default resolves, yet the override
+    // was tested as a path alone and refused as not executable — and in the older door it
+    // skipped the screen with no output at all.
+    await bareFixture()
+    await stub("etymd", '#!/bin/sh\nprintf \'bare-name %s\\n\' "$*" >> "$ETYMD_RECORD"\nexit 0\n')
+    const log = path.join(dir, "bare-name.log")
+    const env = {
+      ...process.env,
+      PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+      ETYMD_RECORD: log,
+      CONTENT_GATE: "etymd",
+    }
+    const pp = await door(".githooks/pre-push", [], env)
+    expect(pp.code).toBe(0)
+    expect(pp.stderr).not.toContain("is set but not usable")
+    const pc = await door(".githooks/pre-commit", [], env)
+    expect(pc.code).toBe(0)
+    expect(pc.stderr).not.toContain("is set but not usable")
+    const msg = path.join(dir, "msg.txt")
+    await fs.writeFile(msg, "chore: gate\n", "utf8")
+    const cm = await door(".githooks/commit-msg", [msg], { ...env, COMMIT_MSG_GATE: "etymd" })
+    expect(cm.code).toBe(0)
+    expect(cm.stderr).not.toContain("is set but not usable")
+
+    const body = await fs.readFile(log, "utf8")
+    expect(body).toContain("bare-name screen --tree --advisory")
+    expect(body).toContain("bare-name screen --staged")
+    expect(body).toContain("bare-name screen --message")
+  })
+
+  it("a bare name that no PATH lookup answers stays the loud refusal, and says what was tried", async () => {
+    await bareFixture()
+    const env = { ...process.env, CONTENT_GATE: "no-such-checker" }
+    const pc = await door(".githooks/pre-commit", [], env)
+    expect(pc.code).toBe(1)
+    expect(pc.stderr).toContain("pre-commit: CONTENT_GATE is set but not usable: no-such-checker")
+    expect(pc.stderr).toContain("a bare name is looked up on PATH, and this one is not there")
+  })
+
+  it("PINNED: a repo-owned guard that builds the checker gets the whole-tree screen on the first push", async () => {
+    // Pack 56. The push hook chose its advisory screener at its very top, before the repo-owned
+    // guard ran. A checkout with neither a build nor an installed etymd — a first clone — ran
+    // every step on the build the guard just made and skipped the screen without a word; from
+    // the second push on, the build existed and the screen ran.
+    await write("package.json", JSON.stringify({ name: "etymd", private: true }) + "\n")
+    await write("AGENTS.md", "# AGENTS.md\n")
+    await pExecFile("git", ["add", "."], { cwd: dir })
+    await gates()
+    // The guard "builds" the checker: a dev build that records what it is asked to do.
+    await write(
+      ".githooks/pre-push.local",
+      "#!/bin/sh\nmkdir -p dist\ncat > dist/cli.js <<'EOF'\n#!/bin/sh\nprintf 'built %s\\n' \"$*\" >> \"$ETYMD_RECORD\"\nEOF\nchmod +x dist/cli.js\n",
+    )
+    await fs.chmod(path.join(dir, ".githooks/pre-push.local"), 0o755)
+    const log = path.join(dir, "built.log")
+    // No etymd anywhere on PATH and no override: the build the guard makes is the only checker.
+    const barePath = (process.env.PATH ?? "")
+      .split(path.delimiter)
+      .filter((d) => !existsSync(path.join(d, "etymd")))
+      .join(path.delimiter)
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([k]) => k !== "CONTENT_GATE"),
+    )
+    const run = await door(".githooks/pre-push", [], { ...env, PATH: barePath, ETYMD_RECORD: log })
+    expect(run.code).toBe(0)
+    expect(run.stderr).not.toContain("is set but not usable")
+    expect(await fs.readFile(log, "utf8")).toContain("built screen --tree --advisory")
   })
 
   it("an unset gate stays a silent no-op — the line is for misconfiguration, not absence", async () => {
@@ -3407,7 +3477,7 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
       ".githooks/pre-commit",
       [
         "#!/bin/sh",
-        'GATE="${CONTENT_GATE:-$(if [ -x ./dist/cli.js ]; then echo ./dist/cli.js; else command -v etymd || true; fi)}"',
+        'GATE="${CONTENT_GATE:-$(if [ -x ./dist/cli.js ]; then echo ./dist/cli.js; else echo etymd; fi)}"',
         'if [ -x "$GATE" ]; then',
         '  "$GATE" screen --staged',
         "fi",

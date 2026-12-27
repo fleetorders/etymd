@@ -81,7 +81,11 @@ fi
 # safe to commit anywhere, active only where you opted in.
 #
 # Bypass, with a reason: git commit --no-verify
-GATE="${CONTENT_GATE:-$(if [ -x ./dist/cli.js ]; then echo ./dist/cli.js; else command -v etymd || true; fi)}"
+GATE="${CONTENT_GATE:-$(if [ -x ./dist/cli.js ]; then echo ./dist/cli.js; else echo etymd; fi)}"
+case "$GATE" in
+  (*/*) ;;
+  (*) GATE=$(command -v -- "$GATE" 2>/dev/null || true) ;;
+esac
 if [ -x "$GATE" ]; then
   if ! "$GATE" screen --staged; then
     "$GATE" screen --help >/dev/null 2>&1 ||
@@ -89,9 +93,10 @@ if [ -x "$GATE" ]; then
     exit 1
   fi
 elif [ -n "${CONTENT_GATE:-}" ]; then
-  echo "pre-commit: CONTENT_GATE is set but not usable: $GATE — point it at an executable checker that understands 'screen', or unset it (staged screen refused)" >&2
+  echo "pre-commit: CONTENT_GATE is set but not usable: $CONTENT_GATE — point it at an executable checker that understands 'screen', or unset it (staged screen refused)" >&2
+  [ -n "$GATE" ] || echo "  a bare name is looked up on PATH, and this one is not there" >&2
   exit 1
 fi
 
 exit 0
-# etymd:generated pack-v55 50ee590dd7e30307
+# etymd:generated pack-v56 2d984c957e63e6c4

@@ -246,6 +246,12 @@ export function isSelfBuildRepo(facts: ProjectFacts): boolean {
  *
  * Resolution order, everywhere: an explicit CONTENT_GATE, then whatever `etymd` is on PATH.
  *
+ * A bare name is looked up on PATH wherever it appears (pack 56). The override used to be
+ * tested as a path alone, so `CONTENT_GATE=etymd` — the same name the default resolves — was
+ * refused as unusable, and in the older door it skipped the screen with no output at all: the
+ * silent disarm the refusal below exists to prevent. A value with a slash is a path and is
+ * tested as one; a value that resolves to nothing leaves the override unusable, and loud.
+ *
  * In this package's OWN repo — and only there, decided at generation time from the manifest
  * name — one step is inserted between them, for the dogfood case: a repo developing the
  * screener has to gate on its own unreleased build, or its hooks enforce the last PUBLISHED
@@ -259,9 +265,16 @@ export function isSelfBuildRepo(facts: ProjectFacts): boolean {
  * silence. Deciding at generation time keeps that step out of every repo it cannot be true for;
  * a repo that needs a different runner for one invocation still has CONTENT_GATE.
  */
-function contentGateResolution(selfBuild: boolean): string {
-  if (!selfBuild) return `GATE="\${CONTENT_GATE:-$(command -v etymd || true)}"`
-  return `GATE="\${CONTENT_GATE:-$(if [ -x ./dist/cli.js ]; then echo ./dist/cli.js; else command -v etymd || true; fi)}"`
+function gateResolution(selfBuild: boolean, envVar: string, indent = ""): string {
+  // Both arms end in a bare name, so one PATH lookup closes the resolution.
+  const fallback = selfBuild
+    ? "$(if [ -x ./dist/cli.js ]; then echo ./dist/cli.js; else echo etymd; fi)"
+    : "etymd"
+  return `${indent}GATE="\${${envVar}:-${fallback}}"
+${indent}case "$GATE" in
+${indent}  (*/*) ;;
+${indent}  (*) GATE=$(command -v -- "$GATE" 2>/dev/null || true) ;;
+${indent}esac`
 }
 
 /**
@@ -341,13 +354,21 @@ function gateDoor(hook: string, envVar: string, what: string, inner: string): st
     inner,
     `elif [ -n "\${${envVar}:-}" ]; then`,
     `  echo "${unusableOverride(hook, envVar)} (${what} refused)" >&2`,
+    `  ${bareNameLine()}`,
     `  exit 1`,
     `fi`,
   ].join("\n")
 }
 
 function unusableOverride(hook: string, envVar: string): string {
-  return `${hook}: ${envVar} is set but not usable: $GATE — point it at an executable checker that understands 'screen', or unset it`
+  // The value as it was set, not the resolved path: a bare name that no PATH lookup answers
+  // resolves to nothing, and an empty name would explain nothing.
+  return `${hook}: ${envVar} is set but not usable: \$${envVar} — point it at an executable checker that understands 'screen', or unset it`
+}
+
+/** Said under the refusal when the override was a bare name and no PATH lookup answered. */
+function bareNameLine(): string {
+  return `[ -n "$GATE" ] || echo "  a bare name is looked up on PATH, and this one is not there" >&2`
 }
 
 /**
@@ -358,15 +379,30 @@ function unusableOverride(hook: string, envVar: string): string {
  * local guard, the package steps, the shell gate and the materialised audit: the override's
  * usability is known before any of them start, and a typo should cost seconds, not the whole
  * push. The screen at the end then only opens or stays a silent no-op.
+ *
+ * Only an OVERRIDE is resolved here (pack 56). The default screener is chosen where the screen
+ * runs, at the end, because the repo-owned guard and the suite may build one after this hook
+ * has started: resolved at the top, the first push from a checkout with neither a build nor an
+ * installed etymd ran every step on the fresh build and skipped the screen without a word.
  */
 function prePushContentGatePreflight(selfBuild: boolean): string {
   return `# The content screen at the end of this hook is advisory — its findings never block the push —
 # but an override set to something unusable is a configuration error, and that refuses. Checked
-# here, before every long step, so a typo costs seconds rather than the whole push.
-${contentGateResolution(selfBuild)}
-if [ ! -x "$GATE" ] && [ -n "\${CONTENT_GATE:-}" ]; then
-  echo "${unusableOverride("pre-push", "CONTENT_GATE")} (a configuration error refuses the push; the advisory screen's own findings never do)" >&2
-  exit 1
+# here, before every long step, so a typo costs seconds rather than the whole push. Only an
+# OVERRIDE is resolved here: the default screener is chosen where the screen runs, at the end,
+# because the repo-owned guard and the suite may build one after this hook has started.
+if [ -n "\${CONTENT_GATE:-}" ]; then
+${gateResolution(selfBuild, "CONTENT_GATE", "  ")}
+  if [ ! -x "$GATE" ]; then
+    echo "${unusableOverride("pre-push", "CONTENT_GATE")} (a configuration error refuses the push; the advisory screen's own findings never do)" >&2
+    ${bareNameLine()}
+    exit 1
+  fi
+  # The audit below pins its screener probe to CONTENT_GATE and anchors a value that is not
+  # absolute to THIS checkout. A bare name resolved above is exported as the path that was
+  # found: handed on as a name, the audit would read it as a file of the pushing checkout's root.
+  CONTENT_GATE=$GATE
+  export CONTENT_GATE
 fi`
 }
 
@@ -541,7 +577,7 @@ ${localHookCall("pre-commit")}
 # safe to commit anywhere, active only where you opted in.
 #
 # Bypass, with a reason: git commit --no-verify
-${contentGateResolution(selfBuild)}
+${gateResolution(selfBuild, "CONTENT_GATE")}
 ${gateDoor(
   "pre-commit",
   "CONTENT_GATE",
@@ -629,7 +665,7 @@ export function generateCommitMsgHook(gates?: GateConfig): string {
 # permanently published as any file. No-op where no checker is installed.
 #
 # Bypass, with a reason: git commit --no-verify
-GATE="\${COMMIT_MSG_GATE:-$(command -v etymd || true)}"
+${gateResolution(false, "COMMIT_MSG_GATE")}
 ${gateDoor(
   "commit-msg",
   "COMMIT_MSG_GATE",
@@ -2069,7 +2105,12 @@ ${auditStep}
 # Content screen, second pass — the WHOLE TREE rather than one diff. Catches anything committed
 # with --no-verify and anything a rebase or merge brought in from elsewhere. Advisory here: its
 # findings never block the push — the blocking decision belongs at commit time, where the fix
-# is cheap. The checker was resolved, and a broken override refused, at the top of this hook.
+# is cheap. The checker is resolved HERE, not at the top of this hook: the repo-owned guard and
+# the suite above may have built one since this hook started — a first clone of a repository
+# whose guard builds its checker has none until then — and a screener chosen before them skipped
+# this screen with no word on exactly that first push. A set-but-unusable override was already
+# refused at the top.
+${gateResolution(selfBuild, "CONTENT_GATE")}
 if [ -x "$GATE" ]; then
 ${contentScreenCall({
   args: "--tree --advisory",
@@ -2108,7 +2149,7 @@ export function generateArtifactCheckScript(selfBuild = false): string {
 # .etymd-screen-allow entries (with provenance) if you must exempt a string.
 set -eu
 
-${contentGateResolution(selfBuild)}
+${gateResolution(selfBuild, "CONTENT_GATE")}
 [ -x "$GATE" ] || { echo "› artifact-check: no checker installed — skipping."; exit 0; }
 
 WORK=$(mktemp -d)

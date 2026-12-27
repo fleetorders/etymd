@@ -3,11 +3,25 @@
 
 # The content screen at the end of this hook is advisory — its findings never block the push —
 # but an override set to something unusable is a configuration error, and that refuses. Checked
-# here, before every long step, so a typo costs seconds rather than the whole push.
-GATE="${CONTENT_GATE:-$(if [ -x ./dist/cli.js ]; then echo ./dist/cli.js; else command -v etymd || true; fi)}"
-if [ ! -x "$GATE" ] && [ -n "${CONTENT_GATE:-}" ]; then
-  echo "pre-push: CONTENT_GATE is set but not usable: $GATE — point it at an executable checker that understands 'screen', or unset it (a configuration error refuses the push; the advisory screen's own findings never do)" >&2
-  exit 1
+# here, before every long step, so a typo costs seconds rather than the whole push. Only an
+# OVERRIDE is resolved here: the default screener is chosen where the screen runs, at the end,
+# because the repo-owned guard and the suite may build one after this hook has started.
+if [ -n "${CONTENT_GATE:-}" ]; then
+  GATE="${CONTENT_GATE:-$(if [ -x ./dist/cli.js ]; then echo ./dist/cli.js; else echo etymd; fi)}"
+  case "$GATE" in
+    (*/*) ;;
+    (*) GATE=$(command -v -- "$GATE" 2>/dev/null || true) ;;
+  esac
+  if [ ! -x "$GATE" ]; then
+    echo "pre-push: CONTENT_GATE is set but not usable: $CONTENT_GATE — point it at an executable checker that understands 'screen', or unset it (a configuration error refuses the push; the advisory screen's own findings never do)" >&2
+    [ -n "$GATE" ] || echo "  a bare name is looked up on PATH, and this one is not there" >&2
+    exit 1
+  fi
+  # The audit below pins its screener probe to CONTENT_GATE and anchors a value that is not
+  # absolute to THIS checkout. A bare name resolved above is exported as the path that was
+  # found: handed on as a name, the audit would read it as a file of the pushing checkout's root.
+  CONTENT_GATE=$GATE
+  export CONTENT_GATE
 fi
 
 
@@ -1118,7 +1132,16 @@ fi
 # Content screen, second pass — the WHOLE TREE rather than one diff. Catches anything committed
 # with --no-verify and anything a rebase or merge brought in from elsewhere. Advisory here: its
 # findings never block the push — the blocking decision belongs at commit time, where the fix
-# is cheap. The checker was resolved, and a broken override refused, at the top of this hook.
+# is cheap. The checker is resolved HERE, not at the top of this hook: the repo-owned guard and
+# the suite above may have built one since this hook started — a first clone of a repository
+# whose guard builds its checker has none until then — and a screener chosen before them skipped
+# this screen with no word on exactly that first push. A set-but-unusable override was already
+# refused at the top.
+GATE="${CONTENT_GATE:-$(if [ -x ./dist/cli.js ]; then echo ./dist/cli.js; else echo etymd; fi)}"
+case "$GATE" in
+  (*/*) ;;
+  (*) GATE=$(command -v -- "$GATE" 2>/dev/null || true) ;;
+esac
 if [ -x "$GATE" ]; then
   if ! "$GATE" screen --tree --advisory; then
     "$GATE" screen --help >/dev/null 2>&1 ||
@@ -1133,4 +1156,4 @@ fi
 [ "${manual_run:-0}" -eq 1 ] && echo "› manual run: no refs arrived on stdin — the shellcheck and audit gates checked nothing; this exit 0 carries no verdict"
 
 exit 0
-# etymd:generated pack-v55 00c6e8d62c35b790
+# etymd:generated pack-v56 d49aecad5cf4af65
