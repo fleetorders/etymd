@@ -2067,6 +2067,18 @@ if [ -n "$etymd_bin" ]; then
       # are set after the scrub. Only hooksPath is pinned — the rest of the repo's config
       # still reaches the audit unchanged.
       if ! (cd "$wt" && PATH=$audit_path && export PATH && run_gate env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null "$etymd_bin" audit --no-ledger --read-only-root --fail-on ${failOn}); then
+        # A checker older than this hook fails on the option string itself, and a usage
+        # error names no remedy. Its own help says which flags it knows; the push is refused
+        # either way. A help call that fails says nothing about flags, so it adds no hint.
+        if audit_help=$(cd "$wt" && PATH=$audit_path && export PATH && run_gate "$etymd_bin" audit --help 2>&1); then
+          audit_missing=
+          for audit_flag in --no-ledger --read-only-root --fail-on; do
+            case $audit_help in (*"$audit_flag"*) ;; (*) audit_missing="$audit_missing $audit_flag" ;; esac
+          done
+          if [ -n "$audit_missing" ]; then
+            echo "✗ etymd audit: $etymd_bin does not list$audit_missing in audit --help — it is older than this hook; upgrade etymd and push again" >&2
+          fi
+        fi
         exit 1
       fi
       # The remove on the success path gets the shellcheck cleanup branch's own treatment:

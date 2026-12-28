@@ -3240,6 +3240,42 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     expect(body).toContain("--no-ledger --read-only-root --fail-on")
   })
 
+  it("PINNED: a checker that lacks an audit flag is refused with the flags named and the remedy", async () => {
+    // An older checker fails on the hook's own option string; a bare usage error sends the
+    // pusher looking for a fault in their commit.
+    await baseRepo()
+    await write("scripts/run", "#!/bin/sh\necho ok\n")
+    await commitAll("chore: script")
+    await gates()
+    const push = async (helpFlags: string) => {
+      await stub(
+        "etymd",
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "--version" ]; then printf "version: 0.0.0-stub\\n"; exit 0; fi',
+          `if [ "$2" = "--help" ]; then echo "${helpFlags}"; exit 0; fi`,
+          'if [ "$1" = "audit" ]; then echo "stub audit refused" >&2; exit 1; fi',
+          "exit 0",
+        ].join("\n") + "\n",
+      )
+      const env = {
+        ...process.env,
+        PATH: `${path.join(dir, ".stub-bin")}${path.delimiter}${process.env.PATH}`,
+      }
+      return runPrePush(env, update("main", await revParse("HEAD"), await revParse("HEAD~1"))).then(
+        () => expect.unreachable("a failed audit must refuse the push"),
+        (error: { stderr: string }) => error.stderr,
+      )
+    }
+
+    const old = await push("--fail-on <tier>")
+    expect(old).toContain("does not list --no-ledger --read-only-root in audit --help")
+    expect(old).toContain("upgrade etymd")
+    const current = await push("--no-ledger --read-only-root --fail-on <tier>")
+    expect(current).toContain("stub audit refused")
+    expect(current).not.toContain("does not list")
+  })
+
   it("PINNED: a tracked symlink under .etymd refuses the push — the audit's state root cannot be a link out of the tree", async () => {
     // The failure being fixed: .etymd is the one path family the audit engine may write
     // under (its scan cache), and a tracked symlink there — .etymd itself, or anything
