@@ -1,4 +1,3 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
-# CodeRabbit comments on pull requests; it never requests changes.
-reviews:
-  request_changes_workflow: false
+# A repository file without inheritance replaces every inherited setting, so this one stays a single line.
+inheritance: true
