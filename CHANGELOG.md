@@ -1,5 +1,417 @@
 # etymd
 
+## 0.23.0
+
+### Minor Changes
+
+- e681786: `etymd audit --fix` — the audit applies the mechanical fixes it owns
+  before reporting.
+  
+  The first (and so far only) fixable class is decisions-file id order: a
+  `DECISIONS.md` whose `## D-NNN` blocks sit out of append order is
+  rewritten with whole blocks moved into id order. No word and no id
+  changes, only the order; each move is reported by id and by position
+  before and after, and the audit then re-runs on the fixed files, so the
+  report shows what remains, not what it just repaired. Duplicate ids keep
+  their relative order (a stable sort — ordering never renames), and a
+  non-decision `##` section sitting between D-entries makes the reorder
+  refuse with the reason named rather than guess where it belongs.
+  
+  The id-order finding's advice changed to match: move the whole block
+  into id order — previously it suggested renaming the entry, which no
+  repair should do to an append-only record.
+- 7927a2b: The written ledger describes its own format and names its evidence.
+  
+  - A repo that commits `.etymd/ledger.json` had no in-file pointer to its
+    format: a fresh reader could not tell what a row asserts, what the id
+    grammar or the gap tier means, or what closing a row requires. `writeLedger`
+    now stamps a format object (schema version, row and id grammar, tier and
+    status vocabularies, the closing rule) ahead of the entries on every write,
+    refreshed rather than preserved, so the file always describes the grammar
+    the current run writes.
+  - A dead decision-ref finding records `checkedAgainst` — the decisions files
+    actually searched — and the ledger carries the field on every entry a run
+    re-observes, so the committed artefact states its own scope and refreshes it
+    on re-runs. A closed entry keeps its recorded scope untouched: nothing was
+    re-checked for it.
+
+### Patch Changes
+
+- d01f50a: A fleet manifest entry's `archived` field archives the entry only when it
+  is `true` or a date string. Any other non-empty string — "false", "no",
+  "0", a typo — used to archive the entry with no problem raised, hiding the
+  project from every check; such a value is now reported as bad shape and
+  the entry stays live.
+- c642b77: When the push audit fails and the installed `etymd` is older than the generated hook, the refusal
+  now names the audit options it does not list and says to upgrade. The push is refused as before.
+  Run `etymd gates` to pick this up.
+- 7927a2b: Ten audit-layer defects from an independent review (gate pack 45 among them).
+  
+  - screener: the dev-build arm fires only when the built CLI is the running
+    process (realpath equality) — a tree shipping the arm's marker beside an
+    executable CLI is audited, never executed
+  - `audit --fix`: the decisions-file write is confined to the audit root (a
+    symlink resolving outside is left alone, named) and lands atomically
+    (sibling temp + rename, mode preserved) after a conditional re-read refuses
+    a fix whose input changed under it
+  - state-freshness: `##` headings inside fenced examples are not decisions (the
+    detector and the normaliser share one fence-aware scanner); a moved block
+    with no final newline is separated instead of merging into the next heading;
+    a format marker between D-entries refuses the reorder (position governs
+    field requirements); an unmarked decisions file is no longer filed out of
+    scope — its id findings were examined and may resolve
+  - gate pack 45: the shellcheck blocking pattern's path half is greedy, so an
+    error or warning on a colon-bearing tracked path blocks instead of shipping
+    as advice (a filename embedding a literal finding header can now only fail
+    closed)
+  - detect: env's own flags and `NAME=value` settings are skipped before the
+    interpreter, matching the generated classifier — `env -S bash -e` counts as
+    shell, so gates no longer omits the step for such repos
+  - comment-context: a Markdown link destination is a reference, not a bracketed
+    example — a linked record keeps its dangling-reference finding
+- 1488ac3: `comment-truth` judges whether a missing path belongs to this repo from where
+  the commenting file sits, not from every directory name anywhere in the tree.
+  A path in a comment is this repo's when its first directory exists at the root,
+  in a workspace package or their `src/` and `scripts/`, or in the commenting
+  file's own directory or one above it. The old repo-wide set took nearly every
+  quoted path as this repo's, because almost every repo has a `src`, `test` or
+  `docs` directory somewhere, and a directory deep in an unrelated package vouched
+  for a comment elsewhere.
+  
+  `run script` and `run scripts` are read as a stand-in only where the repo has no
+  script of that literal name; a real `script` script is verified like any other,
+  in comments and in the task surface alike.
+  
+  The disclosure for flag-adjacent paths now states the rule it applies: a path
+  written right after a command-line flag is skipped, whether it is the flag's
+  value or an operand after a boolean flag (`node --watch src/x.ts`). The 0.21.1
+  notes described only the first case.
+- 72155de: Fixes to `audit --fix` and to four checks.
+  
+  - `audit --fix` leaves a decisions file alone when it is not valid UTF-8, or when moving an
+    entry with an unclosed code fence would hide the entries after it. A byte-order mark is kept.
+  - Headings indented by up to three spaces, separated by a tab, or empty now end a decision
+    block, so a section between two decisions is no longer moved with the one above it.
+  - An example run of decision ids excuses only its own comment, not the whole file.
+  - A script run through `busybox sh` or `env -S /bin/bash` counts as shell when hooks are set up.
+  - The ledger holds a finding open only when its own file was not examined, not when another
+    file's finding mentions that path.
+- 47e78c6: Gate pack fixes from two independent reviews of installed packs (pack 31).
+  
+  - The shell classifier reads each shebang's interpreter once, as a name, and
+    classifies it by family. A versioned or suffixed build (`bash5`, `zsh-5.9`)
+    now lands in its family, and `env -S bash -e` reads as bash. Node, Python,
+    Ruby, Perl and other non-shell interpreters no longer count as a shell
+    coverage hole: the "script(s) under another interpreter" line now counts only
+    shells the gate cannot check (ksh, ash, csh and the like), so it stops
+    printing on every push of a repo with Node or Python tools.
+  - The checker-version stamp is written only when the push actually read a
+    commit. A push with nothing in range (a delete, a terminal run) used to
+    baseline a shellcheck upgrade that no whole-tree read had followed.
+  - A refused or interrupted push-time audit now deregisters its temporary
+    worktree; it used to leave a registration pointing at a deleted directory
+    behind every failed push.
+  - A `CONTENT_GATE` set to something unusable refuses the push at the start of
+    `pre-push` rather than after the audit, and says it is a configuration error.
+    The advisory screen's own findings still never block. Every broken-override
+    message now points at "an executable checker that understands 'screen'"
+    rather than at etymd alone.
+  - The generated `.githooks/README.md` says it is generated too, and states that
+    the screens are silent no-ops where no checker is installed.
+  - Hook comments now state the push-time audit's tip-only read, the existing
+    branch range's reliance on the remote's commits having been gated, and the
+    direction in which the linked `node_modules` can let an older tip's claim
+    resolve, rather than asserting rules the code does not follow.
+- d01f50a: `comment-truth` reads a missing path's nested-package frame from the
+  commenting file's own position: a path found under a nested package is
+  treated as written from that package only when the commenting file sits
+  inside it. The old check accepted any package's copy of the path — in a
+  monorepo some package always holds a file at the same relative spot, so a
+  deleted root-level `src/...` path could no longer be caught anywhere. The
+  wording in docs/decisions.md (D-014) and docs/limitations.md follows the
+  new scope.
+  
+  A dangling doc reference is now read by the same word rules as the same
+  mention through the path checker: a doc name introduced as an example is
+  an example in both, never flagged in one and reported in the other.
+  Decision references cite labels, not paths, and stay outside the rules.
+  
+  A run that knows no sibling repository names — a local audit, which gets
+  them only from the fleet sweep — now discloses that the sibling-name skip
+  could not be applied, instead of checking differently from the sweep with
+  nothing said.
+- 773e16e: Gate pack 37: the push audit's materialisation refuses filesystem-level
+  escapes, and the ksh family's aliases are checked under the ksh dialect.
+  
+  - The audit worktree's blob writer refuses two escapes the lexical
+    path guard cannot see, both live on a case-insensitive filesystem (the
+    default APFS): two distinct git paths that name one destination (`Foo`
+    and `foo`), and a symlink staged for one entry that would carry a later
+    entry's directory creation or blob write through itself, outside the
+    tree the gate built. Both are refused like an escaping name.
+  - A clean `mksh`, `pdksh`, `oksh` or `lksh` script no longer blocks the
+    push: shellcheck does not know those shebangs and answered SC1008 at
+    error severity — over the gate's bar — for scripts that were clean.
+    They are still checked, never excluded: staged to their own list and
+    read with `--shell=ksh`, held to the same verdict bar as the rest.
+- a12c358: Gate pack 38: four push-gate holes closed in the template.
+  
+  - A push to an explicit URL or path on an existing branch bounds its
+    checked range by the destination sha alone. The old rule subtracted
+    every remote's tracking refs there, so a tip an unrelated remote
+    happened to hold subtracted itself out of its own push — the exact
+    pushed bytes skipped the shell checker.
+  - The checkout's `node_modules` is linked into the audit tree only where
+    that tree has no `node_modules` entry of its own. With a committed one,
+    `ln -s` wrote `node_modules/node_modules` inside it, and through a
+    symlinked one the write followed it outside the audit tree. The lookup
+    of the checkout root also runs scrubbed: an exported `GIT_WORK_TREE`
+    answered for the wrong tree and the link silently never happened.
+  - A pushed ref that resolves to no commit — a tag pointing at a blob or
+    a tree — is skipped with a disclosure line instead of refusing the
+    push: the audit worktree cannot stand one up, and a valid tag is not a
+    failed gate. The shell checker already tolerated these silently.
+  - The checker-version stamp moves only when commits were checked, so a
+    deletes-only push cannot fake a re-baseline the next push then trusts.
+- 93b86f1: Gate pack 39: the push audit resolves its tool outside the audited tree.
+  
+  - The generated pre-push captures `etymd` once at hook scope, anchored to
+    an absolute path, before the audit worktree is materialised. The audit
+    used to resolve `etymd` through PATH with the audited tree as its
+    working directory, so a tree whose content could satisfy that lookup —
+    a relative PATH component naming the tree's root — supplied its own
+    auditor, and a pushed tree shipping a self-clearing `etymd` audited
+    itself. The auditor is now chosen by the checkout, never by the tree
+    under audit.
+- 7927a2b: Gate pack 40: the push audit runs on a PATH the hook chooses.
+  
+  The caller's PATH may carry an empty segment, `.` or a relative entry — each
+  of which means the audited tree once the audit's `cd` lands — so `run_gate`'s
+  `env` and the node runtime behind etymd's `/usr/bin/env` shebang could resolve
+  executables from the very tree being certified. The generated pre-push now
+  builds the audit's search path from trusted locations only: the resolved
+  tool's directory, node's own directory when it lives elsewhere, then the
+  system directories. Every entry is absolute by construction, and no pushed
+  executable is ever on the audit's search path at all.
+- 7927a2b: Gate pack 41: a directory whose name contains `:` cannot be one PATH entry.
+  
+  Pack 40 chose the audit's search path from resolved directories, but
+  absoluteness is not the whole guarantee: a checkout whose own name carries the
+  delimiter bakes it into the anchored auditor and node directories, and PATH
+  splits such an entry in two — the relative tail resolves against the
+  materialised tree, so a tree shipping that tail's `env` or `node` receives the
+  very lookups the construction exists to keep off pushed bytes (CWE-426). There
+  is no trusted PATH this hook could build from such a directory, so the push is
+  refused naming it — an operator renames or moves the directory — rather than
+  the audit running exposed. Both resolved directories are checked, the
+  auditor's and node's; ordinary absolute directories are unaffected.
+- 7927a2b: Gate pack 42: the push audit writes nothing into the tree it audits.
+  
+  `--no-ledger` spares the ledger, not the scan cache: the engine still wrote
+  `.etymd/cache/facts.json` wherever a `.etymd` entry exists, and in a
+  materialised tip that entry can be a tracked symlink carrying the write
+  outside the tree the gate built, onto files the developer owns. The audit
+  command gains `--read-only-root` (the engine's existing contract for auditing
+  a tree this run does not own) and the generated pre-push passes it beside
+  `--no-ledger`: the tree is throwaway, nothing legitimate is ever written into
+  it. `--fix` refuses the combination aloud rather than silently skipping.
+- 7927a2b: Gate pack 43: the faithful bound, the source git dir, positive tip typing.
+  
+  Three holes in the emitted pre-push, closed in the pack template:
+  
+  - The shellcheck range may be narrowed by tracking refs only where they
+    describe the push destination itself: a configured remote whose single push
+    URL (`--push --all`) is its fetch URL. A path/URL push and a split-URL
+    remote bound by the destination sha alone — whole history where no sha can
+    bound (new branch, unseen rsha) — never by every remote's refs, which twice
+    zeroed the exact pushed bytes. A faithful unfetched remote still discloses
+    its whole-history read.
+  - The audit resolves the source git dir once with the inherited environment
+    intact and passes `--git-dir` on every scrubbed call (`worktree add`,
+    `ls-tree`, the per-entry `cat-files`, `show-toplevel`, both removals): the
+    gate's env scrub is what erases the `GIT_DIR` a no-`.git` checkout depends
+    on.
+  - The audit types every tip outright (`cat-file -t`), peels tags and types the
+    result: only a positively-typed blob or tree is the skip-with-disclosure;
+    anything unreadable or untypable refuses the push.
+- 7927a2b: Gate pack 44: pin the audit's screener probe, refuse tracked symlinks under `.etymd`.
+  
+  - The audit exports `CONTENT_GATE` (the screener probe's first-priority arm)
+    ahead of the audit loop, defaulting to the same trusted, absolutised binary
+    the audit itself runs; the pusher's own override stays theirs. Without the
+    pin, the probe's dev-build arm could execute a CLI shipped inside the pushed
+    tree during a certified push.
+  - The materialiser refuses any tracked symlink at `.etymd` or under it: that
+    is the audit engine's state root, the one path family the engine may write
+    under, and a link there could carry engine writes outside the throwaway
+    worktree. The invocation already runs read-only (pack 42); the refusal holds
+    regardless of the running engine's vintage.
+- 7927a2b: Gate pack 46: cleanup failures keep their promise, name their remedy.
+  
+  - The shellcheck cleanup-failure branch promised the residue could be found
+    and removed, then exited into the subshell's own exit trap, which deleted
+    the scratch root in the same breath; the traps are now cleared before the
+    message, and the message says what actually happens: the tree stays in place
+    for removal by hand.
+  - The audit worktree-remove failure named the tree and git's reason but not
+    the remedy: the exit trap takes the scratch directory, while a failed remove
+    leaves the registration under `.git/worktrees` — `git worktree list` and
+    `git worktree prune` are now said to the user, never run by the hook (a
+    prune would drop other worktrees' registrations).
+  - The node_modules link comment argued only the link's benefit; it now names
+    the skew side too (command claims resolve against today's install) and why
+    that side is accepted: rare and self-correcting at the next install,
+    against command coverage lost on every push.
+- 05395bd: Gate pack 47: the repo-owned seam runs scrubbed on pre-push, and every seam
+  call gains a tripwire.
+  
+  - A `.local` seam's guard whose tests build fixture repositories could hand
+    git's exported `GIT_*` names to a child git, which ignores its own `--cwd`
+    and operates on the real repository instead of the scratch one — with a
+    linked worktree's `GIT_DIR` it re-initialised the clone and wrote
+    `core.bare=true` into the shared config, leaving every checkout refusing
+    every command. The pre-push seam call now runs through the hook's own
+    scrub (`run_gate`), which is emitted before the seam for that purpose; a
+    push-side guard needs none of those names.
+  - The commit-time seams (pre-commit, commit-msg) are deliberately NOT
+    scrubbed: `git commit --only`/`-o`/`-a` point the hook at a temporary
+    index through `GIT_INDEX_FILE`, and a staged-file guard must read that
+    index. The generated comment now teaches the per-child idiom instead of
+    the old whole-environment one: wrap the fixture-building command alone in
+    `git rev-parse --local-env-vars` unsets.
+  - Every seam call, in all three hooks, is wrapped in a tripwire: the
+    repository's identity (core.bare, HEAD, the common config's bytes) is
+    recorded before the guard runs and compared after, and any difference
+    refuses the operation naming what changed and how to restore it — in the
+    `--file` form that still runs once the repo reads bare.
+- 2e76d03: Gate pack 50: in etymd's own repo, the push audit runs on the checkout's dev build.
+  
+  The audit tool resolved to `command -v etymd` alone, so the moment the template's
+  audit invocation gained a flag no release carried yet (`--read-only-root`, pack 42),
+  every push from this repository died on its own option string — the pre-push suite
+  stood red for the whole release window, because the hook enforced the last published
+  behaviour against a tree that had moved past it. The generated pre-push now carries
+  the same dogfood exception the content screen has had since 0.14: keyed on the
+  manifest name at generation time, emitted only into the repository that develops
+  the auditor, a built CLI at `./dist/cli.js` is preferred as the audit tool and
+  anchored absolute. Falling back to the installed tool is disclosed with the build
+  remedy, never silent. Other repositories are untouched — the arm cannot reach them.
+- 18dc5fc: Gate pack 51: the push audit's node_modules link is matched to the audited tip's
+  dependency inputs.
+  
+  The materialised audit tree linked the pushing checkout's `node_modules` for every
+  tip unconditionally, so a tip whose dependencies differ from the checkout's — a
+  release branch beside a newer install, an install refreshed ahead of the commit —
+  had its command claims verified against binaries its commit never declared. The
+  link is now made only when the tip's dependency inputs (the manifest and the
+  lockfile, read as raw blobs like every other byte of the tip) are byte-identical
+  to the pushing checkout's; on the first difference the link is skipped and
+  disclosed, and the tip audits as an install-less tree whose command claims
+  degrade to the engine's existing "unverifiable, skipped". Coverage is lost only
+  where the answer would have been about the wrong install anyway — the accepted
+  skew the old comment documented is accepted no longer.
+- 72155de: Gate packs 52 to 55: four fixes to the generated hooks. Regenerate with `etymd gates`.
+  
+  - A repo-owned guard that switches `HEAD` to another branch at the same commit is refused.
+    Only the commit hash was compared, so the commit could land on the wrong branch.
+  - The advice printed when a guard moved `HEAD` no longer discards uncommitted work. It
+    suggested a hard reset; it now gives an `update-ref`, which leaves the index and files alone.
+  - The push audit resolves each tracked symlink instead of reading its text, so a link that
+    leaves the tree through another link, or through `node_modules`, refuses the push.
+  - In a workspace, the checkout's `node_modules` is used for the push audit only when the
+    workspace configuration and every package manifest match the pushed commit too.
+- 2da4e24: Two repairs from review.
+  
+  The generated pre-push hook keeps the audit's own git calls from firing repository hooks on every
+  Git version. The pin it used is read only from Git 2.31 on: on an older Git (2.26 checked) a hook
+  in the pushed tree still ran. Run `etymd gates` to pick this up.
+  
+  `etymd audit --fix` no longer moves a top-level `# ` heading that sits between two decisions along
+  with the decision above it. It refuses and names the heading, as it already does for a `## ` section.
+- 6280094: The generated `.githooks/README.md` is now emitted in the shape markdown
+  formatters leave alone (pack 30).
+  
+  Prettier's markdown formatter separates a trailing block-level HTML comment
+  from the paragraph above it, so a consumer repo running `prettier --check .`
+  over a freshly installed gate pack failed on the README the moment it was
+  written — regeneration itself turned the consumer's format gate red. The
+  escape a consumer naturally reaches for is worse than the failure: letting
+  the formatter fix the file changes its bytes, the `etymd:generated` stamp no
+  longer matches its digest, and the README is reclassified as hand-edited —
+  kept forever, never refreshed again, the exact silent drift the stamp exists
+  to prevent. The freeze is not hypothetical: a single format pass over an
+  installed pack makes the edit, and the file stops regenerating from that
+  day on.
+  
+  The template now carries the blank line before its stamp and keeps the final
+  newline, so the file passes `prettier --check` byte-for-byte as generated,
+  under the formatter generations that demand the blank line and the ones that
+  do not. Existing installs regenerate normally: the old README classifies as
+  stale, not edited. Repos that worked around this by ignoring `.githooks/` in
+  their formatter config can drop the ignore after upgrading.
+- d01f50a: Release notes now position etymd beside Claude Code's native
+  `/doctor prompt-audit` (added in 2.1.283): the two audit different halves
+  of an agent's instructions, and etymd stays the single source for the
+  repository half on every harness.
+  
+  - Only the native audit sees the loaded session surface: user-level
+    skills, commands and memory indexes, frontmatter conventions across
+    them, model names pinned inside dated records, and the vendor plugin
+    inventory. A repository checker cannot see any of that; none of it is
+    keyed to a repository.
+  - Only etymd sees the repository surface: source comments (stale paths,
+    dead commands, dangling doc and decision references), dependency pins,
+    CI-versus-local gate parity, context budgets against the committed
+    baseline, the decisions record's freshness, and the task an agent is
+    handed — checked the same way whichever agent reads the files.
+  - The overlap is instruction-file truth: both check paths and commands
+    that instruction files name. etymd checks them against the repository
+    itself and remembers findings between runs; the native audit checks
+    them against the loaded session, where a repository checker has no
+    standing.
+  
+  A repository serving one harness benefits from both audits; a repository
+  serving several has etymd as the only audit that follows the files rather
+  than the harness.
+- d33946d: Lens and fleet fixes from an independent review of 2026-11-28.
+  
+  - The comment lens no longer truncates a file's findings at ten: a
+    still-broken command behind twelve stale paths used to vanish from the
+    run, and the ledger marked it done on the next audit. All findings are
+    reported; a disclosure names the flood instead of hiding evidence.
+  - A workspace package no longer vouches for a root-level comment's path.
+    The instruction-file monorepo rule (any package's copy satisfies any
+    claim) masked source comments: a root comment naming `src/index.ts`
+    passed while only `packages/shared/src/index.ts` existed. A package now
+    frames only the comments written inside it, at the resolver too.
+  - A capitalised "For example" marks its path an example again — the cue
+    pattern had lost its case-insensitive flag, so the same words with a
+    capital F turned an illustrative path into a stale-path finding.
+  - A `../` path that resolves outside the repository (a root-level comment
+    naming a sibling checkout) is read as quoted from elsewhere, not
+    reported missing inside the repo; the same words from a nested file
+    still point inside and stay checkable.
+  - A date-shaped string that is no calendar date (`2026-99-99typo`,
+    `2026-02-30`) no longer archives a fleet entry silently: the whole
+    string must be a real date, or the entry stays live with a bad-shape
+    problem.
+  - An archived entry with the `guarded` profile no longer shows in `fleet board`'s
+    archived note: the note now follows the rule the rows always had — guarded
+    entries never appear — and the JSON and saved Markdown read the same list.
+  - A working `CLAUDE.local.md` pointer no longer makes `fleet add` refuse
+    registration: a local file that symlinks AGENTS.md or imports it with
+    `@AGENTS.md` carries the contract exactly like a CLAUDE.md pointer.
+  - The installer's shell detection counts the ksh family (`.ksh` files and
+    ksh/mksh/pdksh/oksh/lksh shebangs), so a ksh-only repository no longer
+    counts zero scripts and silently loses its shellcheck gate.
+- e44f6c9: Dependency-tree refresh: vite moves 8.3.5 → 8.4.4 under vitest, the
+  in-range fix for the critical advisory against the network-exposed
+  development server (vite 8.3.0–8.3.6). No direct dependency changes —
+  vitest stays 4.1.11; the refresh also picks up the in-range fixes for
+  esbuild (0.27.2, below the advisory window) and semver (7.8.6) in the
+  same lockfile. Dev tooling only; nothing in the published artifact
+  changes.
+
 ## 0.22.0
 
 ### Minor Changes
