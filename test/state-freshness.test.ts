@@ -785,6 +785,22 @@ describe("state-freshness — id order and audit --fix", () => {
     expect(fixed.text).toBe(`# Decisions\n\n${noNewline}\n${block(501, "last")}`)
   })
 
+  it("PINNED: a top-level heading between D-entries refuses the reorder — it is not part of the entry above it", () => {
+    // The failure being fixed: the file is cut on its `## ` headings, so `# Part two` rode at
+    // the tail of the entry above it and ended up heading whatever that entry landed before.
+    const text = `# Decisions\n\n${block(501, "one")}\n# Part two\n\n${block(500, "two")}`
+    expect(normaliseDecisionOrder(text)).toEqual({
+      kind: "refused",
+      reason: expect.stringContaining("top-level heading (# Part two)"),
+    })
+    // In order already: nothing would move, so there is nothing to refuse.
+    const ordered = `# Decisions\n\n${block(500, "one")}\n# Part two\n\n${block(501, "two")}`
+    expect(normaliseDecisionOrder(ordered)).toEqual({ kind: "clean" })
+    // A shell comment inside a fence is an example, never a heading.
+    const fenced = `# Decisions\n\n${block(501, "one")}\n\`\`\`sh\n# note\n\`\`\`\n\n${block(500, "two")}`
+    expect(normaliseDecisionOrder(fenced).kind).toBe("fixed")
+  })
+
   it("PINNED: a format marker between D-entries refuses the reorder — position governs field requirements", async () => {
     // The failure being fixed: the marker rode inside a movable block, so reordering moved
     // it across entries it governed and silently exempted them from the file's declared

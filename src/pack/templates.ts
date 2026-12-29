@@ -2064,9 +2064,11 @@ if [ -n "$etymd_bin" ]; then
       # pusher's permissions. Env config outranks the repository's own config for every git
       # child the audit spawns, and /dev/null as hooksPath is the idiom the materialisation
       # calls above already use; nothing is inherited from the caller, because the values
-      # are set after the scrub. Only hooksPath is pinned — the rest of the repo's config
-      # still reaches the audit unchanged.
-      if ! (cd "$wt" && PATH=$audit_path && export PATH && run_gate env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null "$etymd_bin" audit --no-ledger --read-only-root --fail-on ${failOn}); then
+      # are set after the scrub. GIT_CONFIG_PARAMETERS is what \`git -c\` itself exports to its
+      # children, so every Git reads it; the GIT_CONFIG_COUNT pairs arrived in 2.31 and an
+      # older Git ignores them without a word. Only hooksPath is pinned — the rest of the
+      # repo's config still reaches the audit unchanged.
+      if ! (cd "$wt" && PATH=$audit_path && export PATH && run_gate env GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" "$etymd_bin" audit --no-ledger --read-only-root --fail-on ${failOn}); then
         # A checker older than this hook fails on the option string itself, and a usage
         # error names no remedy. Its own help says which flags it knows; the push is refused
         # either way. A help call that fails says nothing about flags, so it adds no hint.

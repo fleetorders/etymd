@@ -3180,7 +3180,7 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     const hook = await prePush()
     expect(hook).toContain("etymd_bin=$(command -v etymd 2>/dev/null) || etymd_bin=")
     expect(hook).toContain(
-      'run_gate env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null "$etymd_bin" audit --no-ledger --read-only-root --fail-on',
+      `run_gate env GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" "$etymd_bin" audit --no-ledger --read-only-root --fail-on`,
     )
     expect(hook).not.toContain("run_gate etymd audit")
     // The pushing checkout no longer carries the plant at its root, so the hook-scope
@@ -3601,7 +3601,7 @@ describe.skipIf(!existsSync(CLI))("etymd gates — the push-time audit reads the
     expect(hook).toContain('audit_path=$(dirname "$etymd_bin")')
     expect(hook).toContain('audit_path="$audit_path:/usr/bin:/bin:/usr/sbin:/sbin"')
     expect(hook).toContain(
-      'PATH=$audit_path && export PATH && run_gate env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null "$etymd_bin" audit',
+      `PATH=$audit_path && export PATH && run_gate env GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" "$etymd_bin" audit`,
     )
     // The plants stay reachable ONLY from inside the materialised tree — the checkout drops
     // them, so any lookup that found one was served by the pushed bytes.

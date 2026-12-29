@@ -120,6 +120,8 @@ function hasField(block: string, name: string): boolean {
 }
 
 const SECTION_RE = /^ {0,3}##(?=[ \t]|$)/
+/** A top-level heading (`# Part two`): it divides the file above the `## ` level. */
+const TOP_HEADING_RE = /^ {0,3}#(?=[ \t]|$)/
 const DECISION_HEADING_RE = /^ {0,3}##[ \t]+(D-(\d+))\b/
 
 /**
@@ -143,8 +145,11 @@ function scanHeadingsAndFences(text: string): {
   headings: RegExpMatchArray[]
   /** Offset of the opener of a fence never closed, or null when every fence closed. */
   unterminated: number | null
+  /** Top-level `# ` headings outside fences, in file order. */
+  topHeadings: RegExpMatchArray[]
 } {
   const out: RegExpMatchArray[] = []
+  const topHeadings: RegExpMatchArray[] = []
   let fence: { char: string; len: number; offset: number } | null = null
   let unterminated: number | null = null
   for (const line of text.matchAll(/^.*$/gm)) {
@@ -163,9 +168,10 @@ function scanHeadingsAndFences(text: string): {
         fence = null
       }
     } else if (!fence && SECTION_RE.test(line[0])) out.push(line as RegExpMatchArray)
+    else if (!fence && TOP_HEADING_RE.test(line[0])) topHeadings.push(line as RegExpMatchArray)
   }
   if (fence !== null) unterminated = fence.offset
-  return { headings: out, unterminated }
+  return { headings: out, unterminated, topHeadings }
 }
 
 function headingsOutsideFences(text: string): RegExpMatchArray[] {
@@ -211,12 +217,13 @@ export type DecisionOrderResult =
  * Refused, not guessed, where order alone cannot decide: a non-decision `## ` section
  * sitting BETWEEN D-entries has no unambiguous home once the entries move (it may document
  * the neighbour it follows), so the file is left alone with the reason named. Sections after
- * the LAST D-entry stay last — they are appendix material, not interleaved. Duplicate ids
+ * the LAST D-entry stay last — they are appendix material, not interleaved. A top-level `# `
+ * heading between D-entries refuses too: it belongs to the file, not to the entry above it. Duplicate ids
  * stay adjacent in their current relative order (a stable sort): renaming ids is a different
  * repair than ordering them, and `--fix` must never make it implicitly.
  */
 export function normaliseDecisionOrder(text: string): DecisionOrderResult {
-  const { headings, unterminated } = scanHeadingsAndFences(text)
+  const { headings, unterminated, topHeadings } = scanHeadingsAndFences(text)
   const sections: { start: number; end: number; id?: string; num?: number }[] = []
   for (let i = 0; i < headings.length; i++) {
     const h = headings[i] as RegExpMatchArray
@@ -266,6 +273,18 @@ export function normaliseDecisionOrder(text: string): DecisionOrderResult {
     .filter((s) => sections[s.i]?.id !== undefined)
   const sorted = [...order].sort((a, b) => a.num - b.num) // Array.sort is stable: duplicates keep file order
   if (order.every((s, idx) => s.i === sorted[idx]?.i)) return { kind: "clean" }
+  // A top-level heading between D-entries divides them into parts. The cut runs on `## `
+  // headings, so it would travel inside the entry above it and head the wrong part.
+  const divider = topHeadings.find((h) => {
+    const at = h.index ?? 0
+    return at > (sections[firstD]?.start ?? 0) && at < (sections[lastD]?.start ?? 0)
+  })
+  if (divider) {
+    return {
+      kind: "refused",
+      reason: `a top-level heading (${divider[0].trim()}) sits between D-entries — it would move along with the entry above it; move the entries by hand`,
+    }
+  }
   // A fence left open sits in the LAST section the scanner shows (it hides every heading
   // after its opener). While that section stays last, the open end faces only the file's
   // end; moved earlier, it fences off the headings that land after it — a "repair" that
