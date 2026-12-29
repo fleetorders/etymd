@@ -8,7 +8,11 @@
 # .etymd-screen-allow entries (with provenance) if you must exempt a string.
 set -eu
 
-GATE="${CONTENT_GATE:-$(if [ -x ./dist/cli.js ]; then echo ./dist/cli.js; else command -v etymd || true; fi)}"
+GATE="${CONTENT_GATE:-$(if [ -x ./dist/cli.js ]; then echo ./dist/cli.js; else echo etymd; fi)}"
+case "$GATE" in
+  (*/*) ;;
+  (*) GATE=$(command -v -- "$GATE" 2>/dev/null || true) ;;
+esac
 [ -x "$GATE" ] || { echo "› artifact-check: no checker installed — skipping."; exit 0; }
 
 WORK=$(mktemp -d)
@@ -27,4 +31,4 @@ if ! "$GATE" screen --dir "$WORK"; then
   exit 1
 fi
 exit 0
-# etymd:generated pack-v28 45c234f637736421
+# etymd:generated pack-v56 51a50170df1116b2

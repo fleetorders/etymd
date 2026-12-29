@@ -2,6 +2,7 @@ import path from "node:path"
 
 import { PACK_VERSION } from "../pack/version.js"
 import { VERSION } from "../version.js"
+import { measureContext } from "./context.js"
 import {
   classifyCommands,
   detectArtifacts,
@@ -17,7 +18,7 @@ import {
   type PackageJson,
 } from "./detect.js"
 import type { DetectedArtifact, FreshnessFacts, ProjectFacts } from "./types.js"
-import { git, readJson } from "./util.js"
+import { git, gitFileScopedConfig, readJson } from "./util.js"
 
 /** Most-common ticket prefix (e.g. "PROJ") in recent commit subjects, if any dominates. */
 function inferTicketKey(subjects: string): string | undefined {
@@ -137,7 +138,10 @@ export async function scanProject(root: string, opts: ScanOptions = {}): Promise
         git(abs, ["rev-parse", "--abbrev-ref", "HEAD"]),
         git(abs, ["rev-parse", "--short", "HEAD"]),
         // `--type=path` expands a leading `~` the way git itself does when it runs the hooks.
-        git(abs, ["config", "--type=path", "--get", "core.hooksPath"]),
+        // File-scoped on purpose: the push audit pins core.hooksPath through GIT_CONFIG_* env
+        // to neutralise hooks for its own children, and that pin must not hide the repo's
+        // real wiring from the very audit the hook is running.
+        gitFileScopedConfig(abs, ["config", "--type=path", "--get", "core.hooksPath"]),
         git(abs, ["log", "-200", "--format=%ae"]),
         git(abs, ["log", "-50", "--format=%s"]),
         // Git's reference frame for a relative core.hooksPath: the worktree TOP, not the
@@ -151,7 +155,8 @@ export async function scanProject(root: string, opts: ScanOptions = {}): Promise
   // old git then reads its wired hooks instead of none, and a genuinely unset hooksPath costs one
   // extra config read. The plain read does not expand `~`; `normalizeHooksPath` does.
   const hooksPathRaw =
-    hooksPathTyped ?? (isRepo ? await git(abs, ["config", "--get", "core.hooksPath"]) : null)
+    hooksPathTyped ??
+    (isRepo ? await gitFileScopedConfig(abs, ["config", "--get", "core.hooksPath"]) : null)
   // Recorded and classified in one frame (`normalizeHooksPath`, against the top) so the recorded
   // fact and the classification derive from one raw spelling and cannot diverge. The RAW spelling
   // is what detectHooks receives — normalisation is applied exactly once, inside it.
@@ -162,6 +167,11 @@ export async function scanProject(root: string, opts: ScanOptions = {}): Promise
   // which keeps build output and vendored scripts out of a repo's own correctness gate.
   const shell = await detectShellSurface(abs, isRepo)
   const freshness = await collectFreshness(abs, isRepo, artifacts, opts.upstreamRemote)
+  // Measured at the default per-file threshold on purpose: totals and file count are
+  // budget-independent (the threshold only picks extraction candidates), so a committed
+  // baseline stays comparable across config changes — drift must not be an artefact of a
+  // budget someone moved.
+  const footprint = await measureContext(abs)
   const packages = workspace.packageGlobs.length
     ? await listWorkspacePackages(abs, workspace.packageGlobs)
     : []
@@ -199,6 +209,11 @@ export async function scanProject(root: string, opts: ScanOptions = {}): Promise
     artifacts,
     shell,
     freshness,
+    context: {
+      totalWords: footprint.totalWords,
+      totalApproxTokens: footprint.totalApproxTokens,
+      files: footprint.files.length,
+    },
     tree,
   }
 }

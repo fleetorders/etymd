@@ -109,4 +109,46 @@ describe("content-screen reachability", () => {
     const probe = await probeScreener(dir, facts())
     expect(probe.hooks).toEqual([".githooks/pre-commit", ".githooks/pre-push"])
   })
+
+  it("PINNED: the dev-build arm never executes a built CLI the audit does not itself run", async () => {
+    // The failure being fixed: the probe took the dev-build arm on the marker plus an
+    // executable dist/cli.js ALONE, so a tree shipping both had its own code executed by
+    // the audit with the auditor's permissions. The arm is taken only when the built CLI is
+    // the very process running this probe.
+    delete process.env.CONTENT_GATE
+    await fs.writeFile(
+      path.join(dir, ".githooks", "pre-commit"),
+      '#!/usr/bin/env sh\nGATE="${CONTENT_GATE:-$(if [ -x ./dist/cli.js ]; then echo ./dist/cli.js; else command -v etymd || true; fi)}"\nif [ -x "$GATE" ]; then\n  "$GATE" screen --staged\nfi\n',
+      "utf8",
+    )
+    const ran = path.join(dir, "built-cli-ran")
+    await fs.mkdir(path.join(dir, "dist"), { recursive: true })
+    await fs.writeFile(
+      path.join(dir, "dist", "cli.js"),
+      `#!/usr/bin/env sh\nprintf x > ${JSON.stringify(ran)}\nexit 0\n`,
+      "utf8",
+    )
+    await fs.chmod(path.join(dir, "dist", "cli.js"), 0o755)
+
+    // This process is vitest, not the audited tree's build: the arm must not fire, and the
+    // planted CLI must not run. The runner falls to PATH resolution instead.
+    const probe = await probeScreener(dir, facts())
+    expect(probe.source).toBe("path")
+    await expect(fs.access(ran)).rejects.toThrow()
+
+    // The arm's one legitimate case: the running process IS the built CLI. argv[1] stands
+    // in for it here; the arm fires and probes that same file.
+    const savedArgv1 = process.argv[1]
+    process.argv[1] = path.join(dir, "dist", "cli.js")
+    try {
+      const self = await probeScreener(dir, facts())
+      expect(self.source).toBe("dev-build")
+      expect(self.runner).toBe(path.join(dir, "dist", "cli.js"))
+      expect(self.answersScreen).toBe(true) // the planted CLI exits 0 for everything
+    } finally {
+      if (savedArgv1 !== undefined) process.argv[1] = savedArgv1
+    }
+    // The self probe ran the planted CLI by design — clean up its sentinel.
+    await fs.rm(ran, { force: true })
+  })
 })

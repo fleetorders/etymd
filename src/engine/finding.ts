@@ -21,6 +21,10 @@ export interface Finding {
   claim: string
   /** File paths, job names, or metrics that ground the claim. Never empty. */
   evidence: string[]
+  /** The records the claim was verified against — for a dead decision ref, the decisions
+   *  files actually searched. Carried into the ledger so the artefact names its own scope:
+   *  the claim is about this repo's record and nothing wider. */
+  checkedAgainst?: string[]
   /** The concrete cost of NOT acting. */
   why: string
   /** What to do about it (may name a etymd command as the fix). */

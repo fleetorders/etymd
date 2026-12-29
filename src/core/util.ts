@@ -58,10 +58,48 @@ export async function isExecutable(p: string): Promise<boolean | null> {
   }
 }
 
-/** Run git in a repo, returning trimmed stdout or null on any failure (never throws). */
+/** Run git in a repo, returning trimmed stdout or null on any failure (never throws).
+ *
+ * A listing grows with its repository: `git ls-files -z` is about 70 bytes a path, so a tree of
+ * some fifteen thousand files already overruns the 1 MiB Node caps a child's output at by
+ * default. The overrun kills the child, and the kill reads as "git did not answer" — a lens or
+ * a screen retires on every large repository while the small fixtures stay green. Measured on a
+ * 1,800-file tree of long paths (1,104,090 bytes): refused under the default, listed below. The
+ * bound stays a guard against a runaway child, not a ceiling on repository size. */
 export async function git(root: string, args: string[]): Promise<string | null> {
   try {
-    const { stdout } = await pExecFile("git", args, { cwd: root, timeout: 4000 })
+    const { stdout } = await pExecFile("git", args, {
+      cwd: root,
+      timeout: 4000,
+      maxBuffer: 256 * 1024 * 1024,
+    })
+    return stdout.trim()
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The `GIT_CONFIG_*` variables that override a config read from OUTSIDE the config files:
+ * command-scope entries (`GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`) and
+ * `-c` passthrough (`GIT_CONFIG_PARAMETERS`, set when a parent git hands its options to a child).
+ */
+const CONFIG_OVERRIDE_ENV = /^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/
+
+/**
+ * Run git with those overrides scrubbed, so a `git config` read answers from the config files
+ * (system, global, local, worktree) alone. A hook harness legitimately pins
+ * `core.hooksPath=/dev/null` through the environment to stop its own children firing hooks —
+ * the generated pre-push audit does exactly that — and an effective-config read would then
+ * report the repository's hooks as unwired exactly while it is running them, turning every
+ * local gate into a false CI-only finding. What a scan records about a repository is the
+ * durable file-scoped wiring, never the ambient override.
+ */
+export async function gitFileScopedConfig(root: string, args: string[]): Promise<string | null> {
+  const env = { ...process.env }
+  for (const k of Object.keys(env)) if (CONFIG_OVERRIDE_ENV.test(k)) delete env[k]
+  try {
+    const { stdout } = await pExecFile("git", args, { cwd: root, timeout: 4000, env })
     return stdout.trim()
   } catch {
     return null

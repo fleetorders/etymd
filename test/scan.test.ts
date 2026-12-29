@@ -87,6 +87,14 @@ describe("scanProject", () => {
     expect(facts.commands.raw).toEqual({})
   })
 
+  it("records the always-loaded footprint as a fact the baseline can drift against", async () => {
+    await write("AGENTS.md", "word ".repeat(10))
+    await write("CLAUDE.md", "word ".repeat(6))
+    const facts = await scanProject(dir)
+    // Distinct files, distinct inodes: both counted. 16 words → round(16/0.75) ≈ 21 tokens.
+    expect(facts.context).toEqual({ totalWords: 16, totalApproxTokens: 21, files: 2 })
+  })
+
   it("detects pnpm workspace packages", async () => {
     await write("package.json", JSON.stringify({ name: "root", private: true }))
     await write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n")
@@ -142,6 +150,40 @@ describe("scanProject", () => {
     expect(facts.hooks.source).toBe("githooks")
     expect(facts.hooks.dir).toBe(".githooks")
     expect(facts.hooks.prePush).toBe(true)
+  })
+
+  it("reads core.hooksPath from the config files even when the environment pins it", async () => {
+    // The generated pre-push audit pins core.hooksPath=/dev/null through GIT_CONFIG_* so its
+    // own children cannot fire hooks; the audit running inside that env must still see the
+    // repository's real wiring, or every local gate reads as CI-only exactly when the hook is
+    // running it (the false "your repo is lying" class).
+    await write("package.json", JSON.stringify({ name: "demo", scripts: { test: "vitest run" } }))
+    await write(".githooks/pre-push", "#!/bin/sh\nexit 0\n")
+    await initRepo()
+    await gitIn(["config", "core.hooksPath", ".githooks"])
+
+    const pin = {
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.hooksPath",
+      GIT_CONFIG_VALUE_0: "/dev/null",
+    }
+    const saved: Record<string, string | undefined> = {}
+    for (const [k, v] of Object.entries(pin)) {
+      saved[k] = process.env[k]
+      process.env[k] = v
+    }
+    try {
+      const facts = await scanProject(dir)
+      expect(facts.git.hooksPath).toBe(".githooks")
+      expect(facts.hooks.source).toBe("githooks")
+      expect(facts.hooks.dir).toBe(".githooks")
+      expect(facts.hooks.prePush).toBe(true)
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    }
   })
 })
 
@@ -315,6 +357,56 @@ describe("detectShellSurface — the executable surface package.json cannot see"
     await write("bin/pytool", "#!/usr/bin/env python3\nprint(1)\n")
     await write("bin/nodetool", "#!/usr/bin/env node\n")
     await write("docs/notes.md", "#!/bin/sh is how you write a shebang\n")
+    await initRepo()
+
+    expect(await detectShellSurface(dir, true)).toEqual({ scripts: 4 })
+  })
+
+  it("counts the ksh family — a ksh-only repo still gets its gate", async () => {
+    // The gate's classifier checks ksh and its aliases; the detector's patterns once
+    // matched neither the .ksh extension nor any ksh shebang, so a repo whose scripts are
+    // all ksh counted zero and the installer silently omitted the step that checks them.
+    await write("tool/run.ksh", "#!/bin/ksh\necho hi\n")
+    await write("tool/mk", "#!/usr/bin/env mksh\necho hi\n")
+    await write("tool/pd", "#!/usr/bin/pdksh\necho hi\n")
+    await write("bin/ninetythree", "#!/bin/ksh93\necho hi\n")
+    await initRepo()
+
+    expect(await detectShellSurface(dir, true)).toEqual({ scripts: 4 })
+  })
+
+  it("counts versioned and suffixed family names — the installer and the gate agree on what a shell is", async () => {
+    // The failure being fixed: the detector matched family names only exactly, so an
+    // extensionless #!/usr/local/bin/bash5 script counted zero and `etymd gates` installed
+    // no ShellCheck step at all — the very step the push hook's classifier would have run
+    // on that script. The name may carry the classifier's versioned/suffixed tails, and it
+    // must run to the interpreter word's end: a multi-segment path merely CONTAINING a
+    // shell name has a different interpreter.
+    await write("bin/five", "#!/usr/local/bin/bash5\necho hi\n")
+    await write("bin/zshn", "#!/bin/zsh-5.9\necho hi\n")
+    await write("bin/fifty", "#!/bin/sh50\necho hi\n")
+    await write("bin/notshell", "#!/opt/bash5/wrapper\necho hi\n")
+    await initRepo()
+
+    expect(await detectShellSurface(dir, true)).toEqual({ scripts: 3 })
+  })
+
+  it("counts the interpreter the gate's classifier reads through env's options and applet runners", async () => {
+    // The failure being fixed: the detector read the shebang with its own regex, whose env
+    // arm consumed an option's argument as the interpreter and never modeled an applet
+    // runner — #!/bin/busybox sh and #!/usr/bin/env -S /bin/bash -e classify into the
+    // gate's checked set but counted zero here, so a repo whose only scripts are these
+    // installed no ShellCheck step at all, the very step the gate's classifier would have
+    // run on them. The detector now runs the classifier's own token walk: env's flags and
+    // NAME=value settings are skipped (-u and its kin each take one argument), the word
+    // env hands past its options is read however it is spelled, and a busybox applet is
+    // the interpreter — a busybox running something else still does not count.
+    await write("bin/bb", "#!/bin/busybox sh\necho hi\n")
+    await write("bin/bbenv", "#!/usr/bin/env busybox sh\necho hi\n")
+    await write("bin/split", "#!/usr/bin/env -S /bin/bash -e\necho hi\n")
+    await write("bin/argflag", "#!/usr/bin/env -S -u HOME bash -e\necho hi\n")
+    await write("bin/notapplet", "#!/bin/busybox grep\nfoo\n")
+    await write("bin/plainenv", "#!/usr/bin/env node\n")
     await initRepo()
 
     expect(await detectShellSurface(dir, true)).toEqual({ scripts: 4 })
