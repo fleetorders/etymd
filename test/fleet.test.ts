@@ -3,7 +3,7 @@ import { existsSync } from "node:fs"
 import { promises as fs } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { promisify } from "node:util"
+import { promisify, stripVTControlCharacters } from "node:util"
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -2045,9 +2045,10 @@ describe("fleet sweep — a member's lens that could not run", () => {
         json: opts.json,
         failOn: opts.failOn,
       })
+      const output = out.join("")
       return {
-        lines: out
-          .join("")
+        // CI enables color even on a pipe. Match visible rows without masking escapes in JSON.
+        lines: (opts.json ? output : stripVTControlCharacters(output))
           .split("\n")
           .filter((l) => l.trim() !== ""),
         exit: process.exitCode,
