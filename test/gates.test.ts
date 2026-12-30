@@ -335,6 +335,104 @@ describe.skipIf(!existsSync(CLI))(
       ).toBe("b.txt\n")
     })
 
+    // Both sides wait for a signal so the second git runs strictly inside the guard's lifetime.
+    async function duringPush(change: () => Promise<void>, guard = ":") {
+      await baseRepo()
+      await write("tracked.txt", "tip\n")
+      await commitAll("chore: tip")
+      await gates()
+      const tip = await revParse("HEAD")
+      await write(
+        ".githooks/pre-push.local",
+        `#!/bin/sh
+: > ready
+tries=0
+while [ ! -f resume ]; do
+  tries=$((tries+1))
+  [ "$tries" -lt 600 ] || exit 1
+  sleep 0.1
+done
+${guard}
+`,
+      )
+      await fs.chmod(path.join(dir, ".githooks", "pre-push.local"), 0o755)
+      const push = runPrePush(await stubEnv(), update("main", tip, ZERO)).then(
+        ({ stderr }) => ({ code: 0, stderr }),
+        (e: { code: number; stderr: string }) => ({ code: e.code, stderr: e.stderr }),
+      )
+      try {
+        await pExecFile("sh", ["-c", "until [ -f ready ]; do sleep 0.1; done"], {
+          cwd: dir,
+          timeout: 30_000,
+        })
+        await change()
+      } finally {
+        await write("resume", "")
+        await push
+      }
+      return { tip, ...(await push) }
+    }
+
+    it("allows another commit during pre-push with a single notice and no rollback", async () => {
+      const { code, stderr, tip } = await duringPush(async () => {
+        await pExecFile("git", ["commit", "--allow-empty", "-m", "test: concurrent"], {
+          cwd: dir,
+          env: GIT_ENV,
+        })
+      })
+      expect(code).toBe(0)
+      expect(await revParse("HEAD^")).toBe(tip)
+      expect(stderr.split("\n").filter((line) => line.includes("HEAD"))).toEqual([
+        expect.stringContaining("commits added"),
+      ])
+      expect(stderr).not.toContain("update-ref")
+    })
+
+    it("names changed config keys during pre-push without printing values", async () => {
+      const { code, stderr } = await duringPush(async () => {
+        await pExecFile("git", ["config", "branch.side.remote", "origin\nprivate=value"], {
+          cwd: dir,
+        })
+        await pExecFile("git", ["config", "branch.side.merge", "refs/heads/topic"], { cwd: dir })
+      })
+      expect(code).toBe(0)
+      expect(stderr).toMatch(/config.*branch\.side\.merge.*branch\.side\.remote/)
+      expect(stderr).not.toMatch(/private|refs\/heads\/topic|core\.bare/)
+    })
+
+    it("refuses a concurrent core.bare change during pre-push and names its remedy", async () => {
+      const { code, stderr } = await duringPush(async () => {
+        await pExecFile("git", ["config", "core.bare", "true"], { cwd: dir })
+      })
+      expect(code).toBe(1)
+      expect(stderr).toContain("changed while the guard ran")
+      expect(stderr).toMatch(/restore: git config --file .* core.bare false/)
+    })
+
+    it("refuses a rewritten tip during pre-push without suggesting its removal", async () => {
+      const { code, stderr } = await duringPush(async () => {
+        await pExecFile("git", ["commit", "--amend", "-m", "test: replacement"], {
+          cwd: dir,
+          env: GIT_ENV,
+        })
+      })
+      expect(code).toBe(1)
+      expect(stderr).toContain("HEAD moved")
+      expect(stderr).toContain("another process")
+      expect(stderr).not.toContain("update-ref")
+    })
+
+    it("refuses a rewind during pre-push without assigning blame", async () => {
+      const { code, stderr } = await duringPush(async () => {
+        await pExecFile("git", ["config", "branch.side.remote", "origin"], { cwd: dir })
+      }, "git reset --soft HEAD^")
+      expect(code).toBe(1)
+      expect(stderr).toContain("changed while the guard ran")
+      expect(stderr).toContain("another process")
+      expect(stderr).toContain("restoring drops no commits")
+      expect(stderr).not.toContain(".local changed")
+    })
+
     it("PINNED: a seam that rewrites the repository is refused, naming the change and the remedy", async () => {
       // The scrub covers the known vector; the tripwire covers every other one, whatever the
       // cause. A seam that flips core.bare on purpose exits 0 — its own checks "passed" — and
@@ -356,7 +454,7 @@ describe.skipIf(!existsSync(CLI))(
         refusal = { code: err.code, stderr: err.stderr ?? "" }
       }
       expect(refusal?.code).toBe(1)
-      expect(refusal?.stderr).toContain("changed the repository itself")
+      expect(refusal?.stderr).toContain("changed while the guard ran")
       expect(refusal?.stderr).toContain("core.bare: 'false' → 'true'")
       // The refusal names the remedy in the form that still runs once the repo reads bare.
       // git resolves the physical path (/var → /private/var on macOS), so the assertion reads
@@ -396,7 +494,7 @@ describe.skipIf(!existsSync(CLI))(
         "#!/bin/sh\ngit branch other && git symbolic-ref HEAD refs/heads/other\n",
       )
       expect(refusal.code).toBe(1)
-      expect(refusal.stderr).toContain("changed the repository itself")
+      expect(refusal.stderr).toContain("changed while the guard ran")
       expect(refusal.stderr).toContain(`${before} → refs/heads/other`)
       expect(await revParse("refs/heads/other")).toBe(tip)
       const remedy = refusal.stderr.match(/restore: (git symbolic-ref .+)/)?.[1] ?? ""
