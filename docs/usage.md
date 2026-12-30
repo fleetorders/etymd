@@ -211,6 +211,12 @@ Flags: `--only <names…>` · `--profile <personal|guarded>` · `--truth` · `--
 `--json` (schema `fleet-experimental-0.2`) · `--fail-on <tier>`. `--manifest` is required unless
 the cwd holds `registry.json` — deliberately no env var and no global pointer.
 
+With `--fail-on <tier>` the sweep exits non-zero when a finding sits at or above the tier, and also
+when any member repository has a lens that could not run (D-018): a lens that examined nothing
+files no finding, so findings alone cannot show it. The report's last lines name the member, the
+lens and the reason, and `--json` carries them per project as `couldNotRun`. A sweep without the
+flag keeps exiting 0.
+
 Walkthrough of the pieces:
 
 - **`etymd fleet check`** — validates the manifest pair only, no lenses, non-zero exit on any

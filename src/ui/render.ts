@@ -238,14 +238,18 @@ function count(n: number, singular: string, plural: string): string {
   return `${n} ${n === 1 ? singular : plural}`
 }
 
-/** The audit's last line when a lens could not run.
+/** The last line when a lens could not run — the audit's own, and the fleet sweep's.
  *
  * Printed after everything else on purpose: a gate's output runs to hundreds of lines and its
  * tail is what gets read, while the lens's own coverage line — the one place the reason sat —
  * scrolls away. The exit status is judged beside this line, so it says that too. */
-export function renderCouldNotRun(reports: LensReport[], gated: boolean): void {
+export function renderCouldNotRun(
+  reports: Pick<LensReport, "title" | "reason">[],
+  gated: boolean,
+  subject: "audit" | "fleet sweep" = "audit",
+): void {
   if (!reports.length) return
-  const tail = gated ? theme.dim(" — --fail-on is set, so the audit exits non-zero") : ""
+  const tail = gated ? theme.dim(` — --fail-on is set, so the ${subject} exits non-zero`) : ""
   const unchecked = "what it checks is unchecked, not clean"
   print()
   // One lens: a single line, so the audit's last line names the lens and its reason itself.
@@ -262,6 +266,23 @@ export function renderCouldNotRun(reports: LensReport[], gated: boolean): void {
   }
   print(
     `  ${glyph.bad} ${theme.bad(`${reports.length} lenses could not run — what they check is unchecked, not clean`)}${tail}`,
+  )
+}
+
+/** The fleet sweep's last lines: every member repository's lens that could not run, and why.
+ *
+ * The audit's own line with the member's name beside the lens — a sweep covers many
+ * repositories, and "a lens could not run" is no answer until it says whose. */
+export function renderFleetCouldNotRun(
+  members: { name: string; couldNotRun: Pick<LensReport, "title" | "reason">[] }[],
+  gated: boolean,
+): void {
+  renderCouldNotRun(
+    members.flatMap((m) =>
+      m.couldNotRun.map((l) => ({ title: `${m.name} · ${l.title}`, reason: l.reason })),
+    ),
+    gated,
+    "fleet sweep",
   )
 }
 
@@ -292,6 +313,8 @@ export interface FleetRowView {
   delta: string
   /** When set, the entry was not audited — the note replaces counts, never a silent skip. */
   note?: string
+  /** Lenses of this member that could not run: said in place of, or beside, its open counts. */
+  unchecked?: number
 }
 
 export function renderFleetRows(rows: FleetRowView[]): void {
@@ -301,24 +324,31 @@ export function renderFleetRows(rows: FleetRowView[]): void {
   }
   const nameWidth = maxWidth(rows.map((r) => r.name))
   const ageWidth = maxWidth(rows.map((r) => r.age))
-  const countStr = (c: FleetRowView["counts"]) =>
-    c.risk + c.gap + c.polish === 0
-      ? theme.ok("clean")
-      : [
-          c.risk ? theme.bad(`${c.risk} risk`) : "",
-          c.gap ? theme.warn(`${c.gap} gap`) : "",
-          c.polish ? theme.dim(`${c.polish} polish`) : "",
-        ]
-          .filter(Boolean)
-          .join(theme.dim(" · "))
-  const countsWidth = maxWidth(rows.filter((r) => !r.note).map((r) => countStr(r.counts)))
+  // A green "clean" over a member whose lens never ran reads as examined. The audit's rule
+  // (D-017), kept here per member: the counts say a lens could not run instead.
+  const countStr = (r: FleetRowView) => {
+    const couldNotRun = r.unchecked
+      ? theme.bad(`${count(r.unchecked, "lens", "lenses")} could not run`)
+      : ""
+    const c = r.counts
+    if (c.risk + c.gap + c.polish === 0) return couldNotRun || theme.ok("clean")
+    return [
+      c.risk ? theme.bad(`${c.risk} risk`) : "",
+      c.gap ? theme.warn(`${c.gap} gap`) : "",
+      c.polish ? theme.dim(`${c.polish} polish`) : "",
+      couldNotRun,
+    ]
+      .filter(Boolean)
+      .join(theme.dim(" · "))
+  }
+  const countsWidth = maxWidth(rows.filter((r) => !r.note).map(countStr))
   for (const r of rows) {
     if (r.note) {
       print(`  ${pad(theme.info(r.name), nameWidth)}  ${glyph.bad} ${theme.dim(r.note)}`)
       continue
     }
     print(
-      `  ${pad(theme.info(r.name), nameWidth)}  ${pad(theme.dim(r.age), ageWidth)}  ${pad(countStr(r.counts), countsWidth)}  ${theme.dim(r.delta)}`,
+      `  ${pad(theme.info(r.name), nameWidth)}  ${pad(theme.dim(r.age), ageWidth)}  ${pad(countStr(r), countsWidth)}  ${theme.dim(r.delta)}`,
     )
   }
 }

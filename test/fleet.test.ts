@@ -1710,6 +1710,7 @@ describe("recurringClasses", () => {
         confidence: "high" as const,
       })),
       disclosures: [],
+      couldNotRun: [],
     }) satisfies FleetProjectSweep
 
   it("groups by the engine-minted class prefix and keeps only classes open in ≥2 projects", () => {
@@ -2014,5 +2015,87 @@ describe("fleet sweep — the milestones contract (board input, shape-checked)",
       )
       expect(result.projects[0]?.findings.some((f) => f.id.includes("/milestones-"))).toBe(false)
     }
+  })
+})
+
+describe("fleet sweep — a member's lens that could not run", () => {
+  let manifestPath: string
+
+  // A directory that is not a git repository: the comment lens's honest "could not run".
+  beforeEach(async () => {
+    await fs.mkdir(path.join(dir, "plain"), { recursive: true })
+    manifestPath = await writeHub([personal("plain")])
+  })
+
+  /** The sweep command with its terminal output captured: the printed lines, and the exit status. */
+  async function captureSweep(opts: { json?: boolean; failOn?: string }) {
+    const out: string[] = []
+    const spy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation((s: string | Uint8Array): boolean => {
+        out.push(String(s))
+        return true
+      })
+    const before = process.exitCode
+    process.exitCode = 0
+    try {
+      await sweepCmd({
+        cwd: path.join(dir, "hub"),
+        manifest: manifestPath,
+        json: opts.json,
+        failOn: opts.failOn,
+      })
+      return {
+        lines: out
+          .join("")
+          .split("\n")
+          .filter((l) => l.trim() !== ""),
+        exit: process.exitCode,
+      }
+    } finally {
+      spy.mockRestore()
+      process.exitCode = before
+    }
+  }
+
+  it("names the member and the lens in its last line, and fails --fail-on", async () => {
+    const gated = await captureSweep({ failOn: "risk" })
+    expect(gated.exit).toBe(1)
+    const last = gated.lines.at(-1) ?? ""
+    expect(last).toMatch(
+      /1 lens could not run — plain · Source comment truth: not a git repository/,
+    )
+    expect(last).toContain("what it checks is unchecked, not clean")
+    expect(last).toContain("--fail-on is set, so the fleet sweep exits non-zero")
+    // The member's row says so too: a gate's output runs long, and the table is what gets scanned.
+    expect(gated.lines.some((l) => /^\s*plain\b/.test(l) && l.includes("could not run"))).toBe(true)
+    // Causality, not coincidence: nothing in the fixture reaches the risk tier, so the lens
+    // alone is what fails the gate.
+    const result = await sweepFleet(await manifestAt(manifestPath), {})
+    expect(
+      [...result.projects.flatMap((p) => p.findings), ...result.wall].filter(
+        (f) => f.tier === "risk",
+      ),
+    ).toEqual([])
+  })
+
+  it("owns the last line of a report run too, without gating it", async () => {
+    const report = await captureSweep({})
+    expect(report.exit).toBe(0)
+    const last = report.lines.at(-1) ?? ""
+    expect(last).toContain("plain · Source comment truth")
+    expect(last).not.toContain("--fail-on")
+  })
+
+  it("carries it per member under --json", async () => {
+    const { lines } = await captureSweep({ json: true })
+    const parsed = JSON.parse(lines.join("\n")) as { projects: Record<string, unknown>[] }
+    expect(parsed.projects[0]?.couldNotRun).toEqual([
+      {
+        lens: "comment-truth",
+        title: "Source comment truth",
+        reason: "not a git repository — tracked source files cannot be enumerated",
+      },
+    ])
   })
 })

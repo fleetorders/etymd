@@ -268,6 +268,7 @@ describe("propose — subject selection (synthetic sweeps)", () => {
       confidence: f.confidence ?? "high",
     })),
     disclosures: [],
+    couldNotRun: [],
   })
 
   const rubric = parseRubric("severity: 1\neconomy: 1\nconfidence: 1\nbreadth: 1\n", "r.txt")

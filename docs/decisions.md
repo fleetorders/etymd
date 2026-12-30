@@ -330,6 +330,8 @@ threw). Every other shortfall stays a `ran` report that says what it could not s
 the audit's last line names each lens that could not run and its reason, and a run with no
 findings says that a lens did not run where it used to say "everything examined holds up".
 
+D-018 carries the same rule to the fleet sweep, a repository at a time.
+
 **Why:** the gate read findings alone, and a lens that never ran files none. On a tree large
 enough to overrun what a child process may return, the source-comment lens retired on every run:
 the audit printed "no findings", the gate exited 0, and the only trace was a ring on one line
@@ -341,3 +343,22 @@ is not a git repository under `--fail-on` is one. That is the honest answer: fix
 listing, the read), or run without the flag for a report. A report run keeps exiting 0, as it does
 with findings. The `--json` schema does not move: a `skipped` report with its `reason` was
 already in `reports`.
+
+## D-018 — The fleet sweep names a member's lens that could not run, and `--fail-on` fails on it
+
+The sweep keeps, per member repository, each lens whose audit report is `skipped` — read through
+`lensesThatCouldNotRun`, the audit's own predicate, never a second test. The report's last lines
+name every one with its member and its reason, the member's row says it where a green "clean"
+stood, and `etymd fleet --fail-on <tier>` exits non-zero when any member has one. A sweep without
+`--fail-on` keeps exiting 0.
+
+**Why:** D-017 closed this hole for one repository's audit, and the sweep had the same one a level
+up. `etymd fleet --fail-on` read each member's findings, and a lens that never ran files none: a
+member repository whose whole check had been skipped added no line to the sweep and nothing to
+its exit status, so a fleet gate went green over a tree nobody had looked at.
+
+**Consequences:** a member a lens cannot examine now fails the sweep where it used to pass. That
+is the honest answer, and the repair is the same as D-017's: fix the cause in that repository
+(the listing, the read), or run without the flag for a report. The fleet `--json` output gains a
+`couldNotRun` field per project (`lens`, `title`, `reason`); that schema
+(`fleet-experimental-0.2`) may still change before 1.0, and the changeset says so.

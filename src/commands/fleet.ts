@@ -36,6 +36,7 @@ import {
 import {
   print,
   renderFindings,
+  renderFleetCouldNotRun,
   renderFleetNotes,
   renderFleetRows,
   section,
@@ -116,9 +117,14 @@ async function readLastSweep(
   return { record: rec as LastSweepRecord }
 }
 
-function failOnExit(failOn: string | undefined, findings: Finding[]): void {
+/** The sweep's gate: a finding at or above the tier, or a member repository's lens that could not run. */
+function failOnExit(
+  failOn: string | undefined,
+  findings: Finding[],
+  lensCouldNotRun: boolean,
+): void {
   if (failOn === undefined) return
-  if (meetsFailOn(findings, parseFailOnTier(failOn))) process.exitCode = 1
+  if (meetsFailOn(findings, parseFailOnTier(failOn)) || lensCouldNotRun) process.exitCode = 1
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -156,7 +162,13 @@ export async function sweep(opts: FleetSweepCmdOptions): Promise<void> {
   const previousWallIds = new Set((previous?.wall ?? []).map((e) => e.id))
 
   const allFindings = [...result.projects.flatMap((p) => p.findings), ...result.wall]
-  failOnExit(opts.failOn, allFindings)
+  // The audit's rule (D-017), a level up: a lens that examined nothing files no finding, so a
+  // gate over findings alone passes a member repository that no lens looked at (D-018).
+  failOnExit(
+    opts.failOn,
+    allFindings,
+    result.projects.some((p) => p.couldNotRun.length > 0),
+  )
 
   // A filtered sweep must not move the delta baseline — the next full sweep would misreport
   // everything it skipped as new/resolved (the ledger's partial-run rule, applied to deltas).
@@ -188,7 +200,7 @@ export async function sweep(opts: FleetSweepCmdOptions): Promise<void> {
   } else {
     if (autoNote) print(`  ${theme.dim(`◦ ${autoNote}`)}`)
     if (baselineNote) print(`  ${theme.dim(`◦ ${baselineNote}`)}`)
-    renderSweep(result, previous, delta, wallNew)
+    renderSweep(result, previous, delta, wallNew, opts.failOn !== undefined)
   }
 
   if (fullSweep) {
@@ -216,6 +228,7 @@ function renderSweep(
   previous: LastSweepRecord | null,
   delta: Record<string, { new: string[]; resolved: string[] }>,
   wallNew: string[],
+  gated: boolean,
 ): void {
   section(
     `Fleet sweep ${theme.dim(`· ${path.basename(result.manifest)} · ${result.projects.length} project(s) · schema ${result.schema}`)}`,
@@ -233,6 +246,7 @@ function renderSweep(
       counts: p.counts,
       delta: deltaStr,
       note: p.unresolved,
+      unchecked: p.couldNotRun.length,
     }
   })
   renderFleetRows(rows)
@@ -277,6 +291,8 @@ function renderSweep(
       `  ${theme.dim(`out of scope (not audited, named above): ${result.outOfScope.join(", ")}`)}`,
     )
   }
+  // Last on purpose: a gate's tail is what gets read, and the exit status is judged beside it.
+  renderFleetCouldNotRun(result.projects, gated)
 }
 
 // ---------------------------------------------------------------------------------------------

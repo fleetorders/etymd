@@ -18,6 +18,10 @@ written wherever a `.etymd` entry exists. A run that must leave the tree untouch
 CI checkout, or anywhere the tree is not yours to write) passes `--read-only-root` beside it;
 the generated pre-push gate audits its materialised tip with both.
 
+The fleet sweep's `--fail-on` keeps the same rule for each member repository (D-018): a member
+with a lens that could not run fails the sweep, and the report's last lines name the member, the
+lens and the reason.
+
 The ledger and baseline are not CI by-products. They are **committed, reviewable state**,
 updated locally and read in CI. A dismissal (with its reason), an accepted finding, a baseline
 refresh after an intentional restructure: each lands in `.etymd/` and shows up in the pull
