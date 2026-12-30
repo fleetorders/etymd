@@ -896,6 +896,69 @@ exit 23
     }
   })
 
+  /** A kept pre-push of an older pack, beside the classifier of that same pack.
+   *
+   * The pair `gates` just wrote is re-stamped as pack 28: the hook loses every line a later
+   * pack added for its own lists and gains a hand-written step (so its digest no longer
+   * proves it), while the classifier keeps a proof-valid stamp of that pack. Nothing here runs
+   * the hook; `gates` reads both as text. */
+  async function olderPair(): Promise<{ hook: string; classifier: string; out: string }> {
+    await baseRepo()
+    await write("tool/run.sh", "#!/bin/sh\necho ok\n")
+    await pExecFile("git", ["add", "."], { cwd: dir })
+    await gates()
+    const hookPath = path.join(dir, ".githooks", "pre-push")
+    const classifierPath = path.join(dir, ".githooks", "discover-shell-scripts.sh")
+    const [hook, classifier] = await Promise.all([
+      fs.readFile(hookPath, "utf8"),
+      fs.readFile(classifierPath, "utf8"),
+    ])
+    const olderHook = hook
+      .split("\n")
+      .filter(
+        (line) =>
+          !/^# etymd:generated /.test(line) &&
+          !/scripts-env-|scripts-ksh|ksh-alias-count/.test(line),
+      )
+      .join("\n")
+    const body = classifier.slice(0, classifier.lastIndexOf("# etymd:generated"))
+    const olderClassifier = `${body}# etymd:generated pack-v28 ${createHash("sha256").update(body).digest("hex").slice(0, 16)}\n`
+    await fs.writeFile(
+      hookPath,
+      `${olderHook}# a step this repository added by hand\n# etymd:generated pack-v28 0000000000000000\n`,
+    )
+    await fs.writeFile(classifierPath, olderClassifier)
+    return { hook: hookPath, classifier: classifierPath, out: olderClassifier }
+  }
+
+  it("keeps the classifier with a kept pre-push when both come from one pack", async () => {
+    // The hook hands the checker the lists the classifier files, and only two files from one
+    // pack agree on their names. A regeneration that replaced the classifier under a kept hook
+    // filed scripts under names that hook never reads: counted in its heading, never checked,
+    // never named. The pair stays together instead.
+    const { classifier, out: older } = await olderPair()
+
+    const stdout = await gates()
+
+    expect(await fs.readFile(classifier, "utf8")).toBe(older)
+    expect(stdout).toContain(
+      "kept .githooks/discover-shell-scripts.sh with the kept .githooks/pre-push",
+    )
+  })
+
+  it("names the lists a kept pre-push never reads when the pair cannot be kept whole", async () => {
+    // No classifier of the kept hook's pack on disk: the installed one has to be written, so
+    // the run says what the kept hook will not read, rather than leaving a gate that counts.
+    const { classifier } = await olderPair()
+    await fs.unlink(classifier)
+
+    const stdout = await gates()
+
+    expect(stdout).toContain("never reads scripts-ksh, scripts-env-")
+    expect(stdout).toContain("not checked")
+    expect(await fs.readFile(classifier, "utf8")).toContain("pack-v")
+  })
+
   // Merge 2026-10-02: the branch's "repointing a symlink classifies the bytes the link now
   // ships" pin was dropped — the merged gate keeps the shipped design where a symlink is a
   // disclosed skip and its target is checked under its own path ("skips symlink and submodule

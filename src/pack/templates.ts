@@ -64,6 +64,49 @@ export function fileOrigin(text: string): FileOrigin {
   return "unstamped"
 }
 
+/**
+ * The pack version a stamp line names, proven or not.
+ *
+ * `fileOrigin` answers "may I overwrite this?" and needs the digest to prove it. Pairing a
+ * hook with the classifier written beside it needs only the generation: a hand-edited hook
+ * still names the pack whose lists it reads, and that is what decides which classifier fits
+ * it. Undefined when the file carries no stamp line.
+ */
+export function stampPack(text: string): string | undefined {
+  const lines = text.split("\n")
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const match = /^(?:# |<!-- )etymd:generated pack-v(\S+) /.exec(lines[i] as string)
+    if (match) return match[1]
+  }
+  return undefined
+}
+
+/**
+ * The scratch lists that put a script in front of the checker, by the name a hook reads them
+ * under. The tallies (`count`, `zsh-count`, `other-count`, `skip-count`) are left out on
+ * purpose: they number a decision, and say nothing about what reaches the checker.
+ */
+export const SHELL_DISCOVERY_CHECK_LISTS = ["scripts", "scripts-ksh", "scripts-env-"]
+
+/**
+ * The check lists of the pack's classifier that a hook's text never reads — empty for a hook
+ * that does not call the classifier at all.
+ *
+ * A hook hands the checker the lists the classifier files, and only two files from one pack
+ * agree on their names. A script filed in a list the hook never reads is counted in its
+ * heading and neither checked nor named, which is the one outcome this gate must not produce
+ * quietly: `gates` reads this whenever it keeps a hook it did not write.
+ *
+ * Each name is matched as a whole scratch-file name, so `scripts` is not satisfied by
+ * `scripts-ksh`; `scripts-env-` is a family and matches by its prefix.
+ */
+export function shellListsUnread(hookText: string): string[] {
+  if (!hookText.includes("discover-shell-scripts.sh")) return []
+  return SHELL_DISCOVERY_CHECK_LISTS.filter(
+    (name) => !new RegExp(`/${name}(?![-\\w])`).test(hookText),
+  )
+}
+
 export function runPrefix(pm: PackageManager): string {
   switch (pm) {
     case "pnpm":
