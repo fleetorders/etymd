@@ -194,9 +194,15 @@ export const TIER_BADGE: Record<Finding["tier"], string> = {
   polish: pc.dim(pc.bold("POLISH")),
 }
 
-export function renderFindings(findings: Finding[]): void {
+export function renderFindings(findings: Finding[], couldNotRun = 0): void {
   if (!findings.length) {
-    print(`  ${glyph.ok} ${theme.dim("no findings — everything examined holds up")}`)
+    // A green dot over "no findings" reads as a clean audit; when a lens never ran, part of the
+    // tree was not looked at, so the line carries the same ring as that lens's coverage line.
+    print(
+      couldNotRun
+        ? `  ${glyph.bad} ${theme.dim(`no findings in what was examined — ${count(couldNotRun, "lens", "lenses")} could not run; the last line says which`)}`
+        : `  ${glyph.ok} ${theme.dim("no findings — everything examined holds up")}`,
+    )
     return
   }
   for (const f of findings) {
@@ -226,6 +232,37 @@ export function renderLensCoverage(reports: LensReport[]): void {
     )
     for (const d of r.disclosures) print(`       ${theme.dim(`◦ ${d}`)}`)
   }
+}
+
+function count(n: number, singular: string, plural: string): string {
+  return `${n} ${n === 1 ? singular : plural}`
+}
+
+/** The audit's last line when a lens could not run.
+ *
+ * Printed after everything else on purpose: a gate's output runs to hundreds of lines and its
+ * tail is what gets read, while the lens's own coverage line — the one place the reason sat —
+ * scrolls away. The exit status is judged beside this line, so it says that too. */
+export function renderCouldNotRun(reports: LensReport[], gated: boolean): void {
+  if (!reports.length) return
+  const tail = gated ? theme.dim(" — --fail-on is set, so the audit exits non-zero") : ""
+  const unchecked = "what it checks is unchecked, not clean"
+  print()
+  // One lens: a single line, so the audit's last line names the lens and its reason itself.
+  if (reports.length === 1) {
+    for (const r of reports) {
+      print(
+        `  ${glyph.bad} ${theme.bad(`1 lens could not run — ${r.title}: ${r.reason ?? "unknown"}; ${unchecked}`)}${tail}`,
+      )
+    }
+    return
+  }
+  for (const r of reports) {
+    print(`       ${theme.bad(`could not run — ${r.title}: ${r.reason ?? "unknown"}`)}`)
+  }
+  print(
+    `  ${glyph.bad} ${theme.bad(`${reports.length} lenses could not run — what they check is unchecked, not clean`)}${tail}`,
+  )
 }
 
 export function renderLedgerDiff(diff: LedgerDiff): void {

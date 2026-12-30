@@ -42,7 +42,8 @@ scan cache where `.etymd` exists — the flag a throwaway checkout wants) ·
 blocks landed out of append order is rewritten with whole blocks moved into id order — no word
 and no id changed, each move reported; the audit then re-runs on the fixed files. A non-decision
 `##` section between D-entries makes the reorder refuse and say why) ·
-`--fail-on <risk|gap|polish>` (exit non-zero at/above the tier — the CI gate) ·
+`--fail-on <risk|gap|polish>` (exit non-zero at/above the tier, or when a lens could not run —
+the CI gate) ·
 `--upstream <remote>` (this repo is a fork of that remote: freshness counts fork-authored commits
 only, and a source comment last written by one of the remote's commits is not checked, because
 the fork inherited it; run `git fetch <remote>` first, an unfetched remote is disclosed and

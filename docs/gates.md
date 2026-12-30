@@ -11,7 +11,9 @@ npx etymd audit --no-ledger --fail-on risk
 Exit-code contract: without `--fail-on`, `audit` reports and exits 0 no matter what it found.
 With `--fail-on <tier>` (`risk` | `gap` | `polish`) it exits non-zero when any finding at or
 above that tier exists, so `--fail-on risk` blocks on risks only and `--fail-on polish` blocks on
-everything. `--no-ledger` spares the ledger but not the scan cache — the checkout is still
+everything. It exits non-zero also when a lens could not run (D-017): no findings is what an
+unexamined tree looks like too, so the gate does not pass over a check that never happened. In
+every mode the audit's last line names each lens that could not run, and why. `--no-ledger` spares the ledger but not the scan cache — the checkout is still
 written wherever a `.etymd` entry exists. A run that must leave the tree untouched (a throwaway
 CI checkout, or anywhere the tree is not yours to write) passes `--read-only-root` beside it;
 the generated pre-push gate audits its materialised tip with both.

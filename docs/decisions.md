@@ -321,3 +321,23 @@ answer for. Baselines carry one more additive, optional field; an older etymd re
 baseline ignores it. Footprint words staying flat while files split or merge still counts as a
 move, because what every session loads changed. Growth under budget is reported, never blocked —
 whether to act stays with the reader, via the extraction findings that already exist.
+
+## D-017 — A lens that could not run fails the gate, and owns the audit's last line
+
+`--fail-on` exits non-zero when any lens reports `skipped`: the status a lens returns only when it
+examined nothing because what it needed could not be had (a listing that failed, a read that
+threw). Every other shortfall stays a `ran` report that says what it could not see. In every mode
+the audit's last line names each lens that could not run and its reason, and a run with no
+findings says that a lens did not run where it used to say "everything examined holds up".
+
+**Why:** the gate read findings alone, and a lens that never ran files none. On a tree large
+enough to overrun what a child process may return, the source-comment lens retired on every run:
+the audit printed "no findings", the gate exited 0, and the only trace was a ring on one line
+among hundreds. "No findings" is exactly what an unchecked tree looks like, so a gate that cannot
+tell the two apart certifies nothing on the runs where it matters most.
+
+**Consequences:** a tree a lens cannot examine now fails where it used to pass; a directory that
+is not a git repository under `--fail-on` is one. That is the honest answer: fix the cause (the
+listing, the read), or run without the flag for a report. A report run keeps exiting 0, as it does
+with findings. The `--json` schema does not move: a `skipped` report with its `reason` was
+already in `reports`.
