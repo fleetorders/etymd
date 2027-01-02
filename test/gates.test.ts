@@ -1051,6 +1051,36 @@ exit 23
     expect(await fs.readFile(classifier, "utf8")).toContain("pack-v")
   })
 
+  it("names a list the kept pre-push only creates and never hands to the checker", async () => {
+    // The failure being fixed: any mention of a list path counted as reading it. A hook that
+    // truncates every list and then never passes one to the checker was called whole, so a
+    // script the classifier filed there was counted and never checked, with no line said.
+    await baseRepo()
+    await write("tool/run.sh", "#!/bin/sh\necho ok\n")
+    await pExecFile("git", ["add", "."], { cwd: dir })
+    await gates()
+    const hookPath = path.join(dir, ".githooks", "pre-push")
+    const whole = await fs.readFile(hookPath, "utf8")
+    expect(whole).toContain(': > "$shellcheck_tmp/scripts-ksh"')
+    const edited = whole
+      .split("\n")
+      .filter(
+        (line) =>
+          !line.includes('sc_run "$shellcheck_tmp/scripts-ksh"') &&
+          !/^# etymd:generated /.test(line),
+      )
+      .join("\n")
+    await fs.writeFile(
+      hookPath,
+      `${edited}# a step this repository added by hand\n# etymd:generated pack-v28 0000000000000000\n`,
+    )
+    await fs.unlink(path.join(dir, ".githooks", "discover-shell-scripts.sh"))
+
+    const stdout = await gates()
+
+    expect(stdout).toContain("never reads scripts-ksh — ")
+  })
+
   // Merge 2026-10-02: the branch's "repointing a symlink classifies the bytes the link now
   // ships" pin was dropped — the merged gate keeps the shipped design where a symlink is a
   // disclosed skip and its target is checked under its own path ("skips symlink and submodule

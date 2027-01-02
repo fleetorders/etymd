@@ -99,12 +99,15 @@ export const SHELL_DISCOVERY_CHECK_LISTS = ["scripts", "scripts-ksh", "scripts-e
  *
  * Each name is matched as a whole scratch-file name, so `scripts` is not satisfied by
  * `scripts-ksh`; `scripts-env-` is a family and matches by its prefix.
+ *
+ * Creating a list is not reading it: the hook truncates every list before the classifier fills
+ * it, so a path standing after `>` is being written. Only a mention elsewhere hands the list
+ * to the checker.
  */
 export function shellListsUnread(hookText: string): string[] {
   if (!hookText.includes("discover-shell-scripts.sh")) return []
-  return SHELL_DISCOVERY_CHECK_LISTS.filter(
-    (name) => !new RegExp(`/${name}(?![-\\w])`).test(hookText),
-  )
+  const reads = hookText.replace(/>{1,2}\s*(?:"\$[^"]*"|\$[^\s;&|)]*)/g, "")
+  return SHELL_DISCOVERY_CHECK_LISTS.filter((name) => !new RegExp(`/${name}(?![-\\w])`).test(reads))
 }
 
 export function runPrefix(pm: PackageManager): string {
