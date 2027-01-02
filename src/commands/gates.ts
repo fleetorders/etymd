@@ -355,6 +355,17 @@ export async function run(opts: GatesOptions): Promise<void> {
       }
     }
   }
+  // A kept file never passes through the write that sets its mode, and the hook executes the
+  // classifier: a kept copy without its executable bit is a gate that cannot start its
+  // checker, so the bit is restored where the file stands.
+  const repairedMode = new Set<string>()
+  for (const kept of keptWithHook) {
+    const abs = path.join(opts.cwd, kept)
+    if (!gateFiles.find((f) => f.path === kept)?.executable) continue
+    if ((await fs.stat(abs)).mode & 0o100) continue
+    await fs.chmod(abs, 0o755)
+    repairedMode.add(kept)
+  }
   const unread = hookKept && keptWithHook.size === 0 ? shellListsUnread(hookText) : []
   if (unread.length) {
     print(
@@ -394,6 +405,9 @@ export async function run(opts: GatesOptions): Promise<void> {
     print(
       `    ${theme.dim(`the installed etymd writes pack-v${PACK_VERSION}; both stay until ${PRE_PUSH_HOOK} is overwritten (run without --yes to review it)`)}`,
     )
+    if (repairedMode.has(kept)) {
+      print(`    ${theme.dim("it had lost its executable bit; restored, so the hook can run it")}`)
+    }
   }
   print(`  ${glyph.ok} ${theme.dim("set")} ${theme.code("core.hooksPath = .githooks")}`)
   // Restate the tier beside the file that now carries it. The plan above is scrollback by the

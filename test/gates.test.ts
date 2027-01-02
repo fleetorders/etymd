@@ -1026,6 +1026,18 @@ exit 23
     )
   })
 
+  it("restores the executable bit on a classifier it keeps", async () => {
+    // A kept file never passes through the write that sets its mode. The hook executes the
+    // classifier, so a kept copy without the bit is a gate that cannot start its checker.
+    const { classifier } = await olderPair()
+    await fs.chmod(classifier, 0o644)
+
+    const stdout = await gates()
+
+    expect((await fs.stat(classifier)).mode & 0o100).toBe(0o100)
+    expect(stdout).toContain("executable bit")
+  })
+
   it("names the lists a kept pre-push never reads when the pair cannot be kept whole", async () => {
     // No classifier of the kept hook's pack on disk: the installed one has to be written, so
     // the run says what the kept hook will not read, rather than leaving a gate that counts.
