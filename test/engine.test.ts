@@ -111,6 +111,35 @@ describe("reconcileLedger", () => {
     ])
   })
 
+  it("a lens that could not run leaves the findings it filed before as they were", () => {
+    // The failure being fixed: a lens that could not run reports no findings, and the ledger
+    // read that silence as every one of its findings fixed — in a run that says a check did
+    // not run.
+    const first = reconcileLedger(
+      empty,
+      [f("comment-truth/stale-cite:src/a.ts"), f("instruction-truth/stale-path:README.md")],
+      "2026-01-01",
+    )
+    const accepted = {
+      ...first.ledger,
+      entries: first.ledger.entries.map((e) =>
+        e.id === "comment-truth/stale-cite:src/a.ts" ? { ...e, status: "accepted" as const } : e,
+      ),
+    }
+    const second = reconcileLedger(accepted, [], "2026-01-02", [], ["comment-truth"])
+    expect(second.diff.outOfScope.map((e) => e.id)).toEqual(["comment-truth/stale-cite:src/a.ts"])
+    expect(second.diff.resolved.map((e) => e.id)).toEqual([
+      "instruction-truth/stale-path:README.md",
+    ])
+    expect(second.ledger.entries.map((e) => [e.id, e.status, e.lastSeen])).toEqual([
+      ["comment-truth/stale-cite:src/a.ts", "accepted", "2026-01-01"],
+      ["instruction-truth/stale-path:README.md", "done", "2026-01-02"],
+    ])
+    // Held, then resolved by a run that examined it — never silently.
+    const third = reconcileLedger(second.ledger, [], "2026-01-03")
+    expect(third.diff.resolved.map((e) => e.id)).toEqual(["comment-truth/stale-cite:src/a.ts"])
+  })
+
   it("a detail that mentions an excluded path is not that file's finding", () => {
     // The failure being fixed: the outOfScope matcher read the finding id as a plain
     // substring, so an exclusion held open any finding whose DETAIL merely mentioned the
