@@ -336,12 +336,17 @@ describe.skipIf(!existsSync(CLI))(
     })
 
     // Both sides wait for a signal so the second git runs strictly inside the guard's lifetime.
-    async function duringPush(change: () => Promise<void>, guard = ":") {
+    async function duringPush(
+      change: () => Promise<void>,
+      guard = ":",
+      prepare?: () => Promise<void>,
+    ) {
       await baseRepo()
       await write("tracked.txt", "tip\n")
       await commitAll("chore: tip")
       await gates()
       const tip = await revParse("HEAD")
+      await prepare?.()
       await write(
         ".githooks/pre-push.local",
         `#!/bin/sh
@@ -400,6 +405,25 @@ ${guard}
       expect(stderr).not.toMatch(/private|refs\/heads\/topic|core\.bare/)
     })
 
+    it("redacts a changed config key whose subsection is a URL, during pre-push", async () => {
+      // A Git URL rewrite keeps its credentials in the key itself, so naming the key is
+      // printing the password. The section and the setting stay; the URL does not.
+      const { code, stderr } = await duringPush(async () => {
+        await pExecFile(
+          "git",
+          [
+            "config",
+            "url.https://reader:dusk-harbor-7f3a@example.invalid/.insteadOf",
+            "git@example.invalid:",
+          ],
+          { cwd: dir },
+        )
+      })
+      expect(code).toBe(0)
+      expect(stderr).toMatch(/config keys changed.*url\.<redacted>\.insteadof/)
+      expect(stderr).not.toContain("dusk-harbor-7f3a")
+    })
+
     it("refuses a concurrent core.bare change during pre-push and names its remedy", async () => {
       const { code, stderr } = await duringPush(async () => {
         await pExecFile("git", ["config", "core.bare", "true"], { cwd: dir })
@@ -407,6 +431,33 @@ ${guard}
       expect(code).toBe(1)
       expect(stderr).toContain("changed while the guard ran")
       expect(stderr).toMatch(/restore: git config --file .* core.bare false/)
+    })
+
+    it("refuses a detached HEAD moved to one of its descendants during pre-push", async () => {
+      // A detached HEAD names no branch. Two empty names compare equal, so without the
+      // branch the ancestor test says nothing about where the checkout went.
+      const { code, stderr } = await duringPush(
+        async () => {
+          await pExecFile("git", ["checkout", "-q", "--detach", "ahead"], { cwd: dir })
+        },
+        ":",
+        async () => {
+          await pExecFile("git", ["checkout", "-q", "-b", "ahead"], { cwd: dir, env: GIT_ENV })
+          await pExecFile("git", ["commit", "--allow-empty", "-m", "test: ahead"], {
+            cwd: dir,
+            env: GIT_ENV,
+          })
+          await pExecFile("git", ["checkout", "-q", "--detach", "main"], {
+            cwd: dir,
+            env: GIT_ENV,
+          })
+        },
+      )
+      expect(code).toBe(1)
+      expect(stderr).toContain("changed while the guard ran")
+      expect(stderr).toContain("HEAD moved")
+      expect(stderr).not.toContain("HEAD advanced")
+      expect(stderr).not.toContain("update-ref")
     })
 
     it("refuses a rewritten tip during pre-push without suggesting its removal", async () => {
@@ -535,6 +586,7 @@ ${guard}
       await pExecFile("git", ["add", "staged.txt"], { cwd: dir })
       await write("tracked.txt", "one\nunstaged edit\n")
       const tip = await revParse("HEAD")
+      const rewound = await revParse("HEAD~1")
       const refusal = await commitThroughSeam(
         '#!/bin/sh\ngit update-ref HEAD "$(git rev-parse HEAD~1)"\n',
       )
@@ -542,12 +594,40 @@ ${guard}
       expect(refusal.stderr).toContain("HEAD moved")
       expect(refusal.stderr).not.toContain("--hard")
       const remedy = refusal.stderr.match(/restore: (git update-ref .+)/)?.[1] ?? ""
-      expect(remedy).toBe(`git update-ref HEAD ${tip}`)
+      expect(remedy).toBe(`git update-ref HEAD ${tip} ${rewound}`)
       await pExecFile("sh", ["-c", remedy], { cwd: dir })
       expect(await revParse("HEAD")).toBe(tip)
       expect(await fs.readFile(path.join(dir, "tracked.txt"), "utf8")).toBe("one\nunstaged edit\n")
       const staged = await pExecFile("git", ["diff", "--cached", "--name-only"], { cwd: dir })
       expect(staged.stdout.trim()).toBe("staged.txt")
+    })
+
+    it("the rewind remedy stops when a commit landed before anyone ran it", async () => {
+      // The remedy arrives in scrollback and runs minutes later. Without the commit it
+      // expects HEAD to be at, it would quietly drop whatever was committed in between.
+      await baseRepo()
+      await write("tracked.txt", "one\n")
+      await commitAll("chore: tracked")
+      await gates()
+      await write("staged.txt", "staged\n")
+      await pExecFile("git", ["add", "staged.txt"], { cwd: dir })
+      const tip = await revParse("HEAD")
+      const rewound = await revParse("HEAD~1")
+      const refusal = await commitThroughSeam(
+        '#!/bin/sh\ngit update-ref HEAD "$(git rev-parse HEAD~1)"\n',
+      )
+      expect(refusal.code).toBe(1)
+      const remedy = refusal.stderr.match(/restore: (git update-ref .+)/)?.[1] ?? ""
+      expect(remedy).toBe(`git update-ref HEAD ${tip} ${rewound}`)
+      await fs.rm(path.join(dir, ".githooks", "pre-commit.local"))
+      await write("later.txt", "later\n")
+      await commitAll("chore: later")
+      const later = await revParse("HEAD")
+      await expect(pExecFile("sh", ["-c", remedy], { cwd: dir })).rejects.toMatchObject({
+        code: 128,
+        stderr: expect.stringContaining("but expected"),
+      })
+      expect(await revParse("HEAD")).toBe(later)
     })
   },
 )

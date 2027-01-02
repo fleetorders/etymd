@@ -516,7 +516,13 @@ function seamTripwireCompare(hook: string): string {
         }
       }
       END {
-        for (k in keys) if (k != "core.bare" && old[k] != now[k]) print k
+        for (k in keys) if (k != "core.bare" && old[k] != now[k]) {
+          # A url, http, https or credential subsection is a URL and may carry a password.
+          n = split(k, part, ".")
+          if (n > 2 && part[1] ~ /^(url|http|https|credential)$/)
+            k = part[1] ".<redacted>." part[n]
+          print k
+        }
       }' | LC_ALL=C sort | paste -sd ',' -)
     if [ -n "$trip_keys" ]; then
       printf '› etymd: config keys changed while the guard ran: %s\\n' "$trip_keys" >&2
@@ -524,7 +530,9 @@ function seamTripwireCompare(hook: string): string {
   fi
   # Only a proven fast-forward on the same ref is safe. Git has already named
   # the commits to push on stdin, so a later commit does not join that push.
-  if [ "$trip_ref" = "$trip_ref_after" ] && [ "$trip_head" != "$trip_head_after" ] &&
+  # A detached HEAD names no branch: two empty names compare equal and prove nothing.
+  if [ -n "$trip_ref" ] && [ "$trip_ref" = "$trip_ref_after" ] &&
+      [ "$trip_head" != "$trip_head_after" ] &&
       [ -n "$trip_head" ] && [ -n "$trip_head_after" ] &&
       git merge-base --is-ancestor "$trip_head" "$trip_head_after" 2>/dev/null; then
     echo "› etymd: HEAD advanced while the guard ran (commits added by an unknown process): $trip_head → $trip_head_after" >&2
@@ -555,10 +563,11 @@ function seamTripwireCompare(hook: string): string {
     elif [ "$trip_head" != "$trip_head_after" ]; then
       echo "  HEAD moved: \${trip_head:-<unborn>} → \${trip_head_after:-<unborn>}" >&2
       # Offer a file-preserving remedy only for a proven rewind, never divergent history.
+      # The third name is the commit HEAD must still be at: git refuses once it moved again.
       if [ -n "$trip_head" ] && [ -n "$trip_head_after" ] &&
           git merge-base --is-ancestor "$trip_head_after" "$trip_head" 2>/dev/null; then
         echo "  if HEAD is still at $trip_head_after, restoring drops no commits and keeps staged and unstaged work" >&2
-        echo "  restore: git update-ref HEAD $trip_head" >&2
+        echo "  restore: git update-ref HEAD $trip_head $trip_head_after" >&2
       fi
     fi
     exit 1
