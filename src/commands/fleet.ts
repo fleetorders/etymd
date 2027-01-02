@@ -158,7 +158,6 @@ export async function sweep(opts: FleetSweepCmdOptions): Promise<void> {
 
   const lastPath = path.join(manifest.dir, LAST_SWEEP_FILE)
   const { record: previous, note: baselineNote } = await readLastSweep(lastPath)
-  const previousIds = (name: string) => new Set((previous?.projects[name] ?? []).map((e) => e.id))
   const previousWallIds = new Set((previous?.wall ?? []).map((e) => e.id))
 
   const allFindings = [...result.projects.flatMap((p) => p.findings), ...result.wall]
@@ -175,12 +174,20 @@ export async function sweep(opts: FleetSweepCmdOptions): Promise<void> {
   const fullSweep = !opts.only && !opts.profile && !opts.truth
 
   const delta: Record<string, { new: string[]; resolved: string[] }> = {}
+  // What the last sweep recorded for a member's lens that could not run this time.
+  const held: Record<string, NonNullable<typeof previous>["projects"][string]> = {}
   for (const p of result.projects) {
-    const prev = previousIds(p.name)
+    const lastSweep = previous?.projects[p.name] ?? []
+    const prev = new Set(lastSweep.map((e) => e.id))
     const current = new Set(p.findings.map((f) => f.id))
+    // A lens that could not run examined nothing: its findings are missing tonight, not
+    // fixed. The last sweep's record of them stays in the baseline, or they read as resolved
+    // tonight and as new the next time the lens runs.
+    const unexamined = (id: string) => p.couldNotRun.some((c) => id.startsWith(`${c.lens}/`))
+    held[p.name] = lastSweep.filter((e) => !current.has(e.id) && unexamined(e.id))
     delta[p.name] = {
       new: [...current].filter((id) => !prev.has(id)),
-      resolved: [...prev].filter((id) => !current.has(id)),
+      resolved: [...prev].filter((id) => !current.has(id) && !unexamined(id)),
     }
   }
   const wallNew = result.wall.filter((f) => !previousWallIds.has(f.id)).map((f) => f.id)
@@ -208,7 +215,10 @@ export async function sweep(opts: FleetSweepCmdOptions): Promise<void> {
       schema: FLEET_JSON_SCHEMA,
       sweptAt: result.sweptAt,
       projects: Object.fromEntries(
-        result.projects.map((p) => [p.name, p.findings.map((f) => ({ id: f.id, tier: f.tier }))]),
+        result.projects.map((p) => [
+          p.name,
+          [...p.findings.map((f) => ({ id: f.id, tier: f.tier })), ...(held[p.name] ?? [])],
+        ]),
       ),
       wall: result.wall.map((f) => ({ id: f.id, tier: f.tier })),
     }

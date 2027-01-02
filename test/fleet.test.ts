@@ -2088,6 +2088,30 @@ describe("fleet sweep — a member's lens that could not run", () => {
     expect(last).not.toContain("--fail-on")
   })
 
+  it("keeps what the last sweep recorded for the lens that could not run", async () => {
+    // The failure being fixed: the member's baseline was rewritten from tonight's findings
+    // alone, so a finding of the lens that did not run read as resolved tonight and as new
+    // the next time the lens ran. The last sweep's record of that lens stays.
+    await captureSweep({ json: true })
+    const lastPath = path.join(dir, "hub", "last.fleet.json")
+    const held = { id: "comment-truth/stale-cite:plain/a.ts", tier: "gap" }
+    const record = JSON.parse(await fs.readFile(lastPath, "utf8")) as {
+      schema: string
+      projects: Record<string, { id: string; tier: string }[]>
+    }
+    record.projects["plain"] = [...(record.projects["plain"] ?? []), held]
+    await fs.writeFile(lastPath, JSON.stringify(record))
+
+    const { lines } = await captureSweep({ json: true })
+
+    const parsed = JSON.parse(lines.join("\n")) as {
+      delta: Record<string, { new: string[]; resolved: string[] }> | null
+    }
+    expect(parsed.delta?.["plain"]).toEqual({ new: [], resolved: [] })
+    const after = JSON.parse(await fs.readFile(lastPath, "utf8")) as typeof record
+    expect(after.projects["plain"]).toContainEqual(held)
+  })
+
   it("carries it per member under --json", async () => {
     const { lines } = await captureSweep({ json: true })
     const parsed = JSON.parse(lines.join("\n")) as { projects: Record<string, unknown>[] }
