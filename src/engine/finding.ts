@@ -104,6 +104,17 @@ export function meetsFailOn(findings: Finding[], failOn: FindingTier): boolean {
   return findings.some((f) => TIER_ORDER[f.tier] <= threshold)
 }
 
+/** The lenses that could not run — a `skipped` report IS that, in the engine's own words.
+ *
+ * Every other way a lens comes back short is a `ran` report that says what it could not see (no
+ * lockfile, a truncated listing). `skipped` is reserved for a lens that examined NOTHING because
+ * what it needed could not be had — a listing that failed, a read that threw — so its absence
+ * from `findings` means "unexamined", and a gate that reads findings alone passes over it:
+ * "no findings" is exactly what an unchecked tree looks like. */
+export function lensesThatCouldNotRun(reports: LensReport[]): LensReport[] {
+  return reports.filter((r) => r.status === "skipped")
+}
+
 /** Canonical ranking: severity first, then cheapest wins inside a tier. */
 export function rankFindings(findings: Finding[]): Finding[] {
   return [...findings].sort(

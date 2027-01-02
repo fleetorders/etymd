@@ -64,6 +64,52 @@ export function fileOrigin(text: string): FileOrigin {
   return "unstamped"
 }
 
+/**
+ * The pack version a stamp line names, proven or not.
+ *
+ * `fileOrigin` answers "may I overwrite this?" and needs the digest to prove it. Pairing a
+ * hook with the classifier written beside it needs only the generation: a hand-edited hook
+ * still names the pack whose lists it reads, and that is what decides which classifier fits
+ * it. Undefined when the file carries no stamp line.
+ */
+export function stampPack(text: string): string | undefined {
+  const lines = text.split("\n")
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const match = /^(?:# |<!-- )etymd:generated pack-v(\S+) /.exec(lines[i] as string)
+    if (match) return match[1]
+  }
+  return undefined
+}
+
+/**
+ * The scratch lists that put a script in front of the checker, by the name a hook reads them
+ * under. The tallies (`count`, `zsh-count`, `other-count`, `skip-count`) are left out on
+ * purpose: they number a decision, and say nothing about what reaches the checker.
+ */
+export const SHELL_DISCOVERY_CHECK_LISTS = ["scripts", "scripts-ksh", "scripts-env-"]
+
+/**
+ * The check lists of the pack's classifier that a hook's text never reads — empty for a hook
+ * that does not call the classifier at all.
+ *
+ * A hook hands the checker the lists the classifier files, and only two files from one pack
+ * agree on their names. A script filed in a list the hook never reads is counted in its
+ * heading and neither checked nor named, which is the one outcome this gate must not produce
+ * quietly: `gates` reads this whenever it keeps a hook it did not write.
+ *
+ * Each name is matched as a whole scratch-file name, so `scripts` is not satisfied by
+ * `scripts-ksh`; `scripts-env-` is a family and matches by its prefix.
+ *
+ * Creating a list is not reading it: the hook truncates every list before the classifier fills
+ * it, so a path standing after `>` is being written. Only a mention elsewhere hands the list
+ * to the checker.
+ */
+export function shellListsUnread(hookText: string): string[] {
+  if (!hookText.includes("discover-shell-scripts.sh")) return []
+  const reads = hookText.replace(/>{1,2}\s*(?:"\$[^"]*"|\$[^\s;&|)]*)/g, "")
+  return SHELL_DISCOVERY_CHECK_LISTS.filter((name) => !new RegExp(`/${name}(?![-\\w])`).test(reads))
+}
+
 export function runPrefix(pm: PackageManager): string {
   switch (pm) {
     case "pnpm":
@@ -432,40 +478,71 @@ fi`
  * and, where the hook's own steps allow it, runs scrubbed.
  */
 function seamTripwireRecord(): string {
-  return `  # Tripwire, first half: the repository's identity — core.bare, HEAD (the commit AND the
-  # branch it names: two branches at one commit share a hash), the common config's bytes —
-  # recorded before the guard runs. A repo-owned guard may CHECK anything; changing the
-  # repository itself is the one damage this hook must not let through silently, whatever the
-  # cause. The reads run with the hook's own environment, deliberately unscrubbed: they must
-  # see THIS repository even when the hook's cwd reaches it only through GIT_DIR, and they
-  # anchor the config absolutely — a guard cannot move the hook's cwd, but the record must not
-  # depend on where later reads resolve from.
+  return `  # Read this checkout's HEAD and the shared config with git's hook environment intact.
+  # Anchor the config now so even a change to core.bare can be diagnosed and repaired.
   trip_cfg="$(git rev-parse --git-common-dir 2>/dev/null)/config"
   case $trip_cfg in
     (/*) ;;
     (*) trip_cfg="$PWD/$trip_cfg" ;;
   esac
-  trip_bare=$(git config --file "$trip_cfg" core.bare 2>/dev/null || true)
+  trip_config() {
+    # Git separates key from value with LF and ends each entry with NUL. Keep the
+    # bytes in decimal: shell variables lose NULs and values can span lines.
+    git config --file "$trip_cfg" --null --list 2>/dev/null | od -An -v -tu1
+  }
+  # A valueless core.bare means true. Keep it distinct from a missing key.
+  trip_bare=$(git config --file "$trip_cfg" --bool core.bare 2>/dev/null || true)
   trip_ref=$(git symbolic-ref -q HEAD 2>/dev/null || true)
   trip_head=$(git rev-parse --verify -q HEAD 2>/dev/null || true)
-  trip_hash=$(git hash-object "$trip_cfg" 2>/dev/null || true)`
+  trip_before=$(trip_config)`
 }
 
-/** The tripwire's compare half. Emitted after the seam call; names the change and its remedy
- *  on refusal. Split from the record because the call between them differs per hook. */
+/** Git holds no exclusive lock across a guard. Report observations without attributing them. */
 function seamTripwireCompare(hook: string): string {
-  return `  # Tripwire, second half: re-read the identity and compare. The guard's own checks may all
-  # have passed — a repository rewritten by its own gate is still damage, and a green exit
-  # over it would be the hook certifying the wound. The refusal names what changed and how to
-  # restore it. --file, rev-parse and reflog keep working where plain git commands refuse
-  # (once core.bare reads true, even git status declines), so the remedies are given in the
-  # --file form that still runs.
-  trip_bare_after=$(git config --file "$trip_cfg" core.bare 2>/dev/null || true)
+  return `  trip_bare_after=$(git config --file "$trip_cfg" --bool core.bare 2>/dev/null || true)
   trip_ref_after=$(git symbolic-ref -q HEAD 2>/dev/null || true)
   trip_head_after=$(git rev-parse --verify -q HEAD 2>/dev/null || true)
-  trip_hash_after=$(git hash-object "$trip_cfg" 2>/dev/null || true)
-  if [ "$trip_bare" != "$trip_bare_after" ] || [ "$trip_ref" != "$trip_ref_after" ] || [ "$trip_head" != "$trip_head_after" ] || [ "$trip_hash" != "$trip_hash_after" ]; then
-    echo "✗ etymd: the repo-owned guard .githooks/${hook}.local changed the repository itself — a guard may check the repo, never rewrite it; refusing" >&2
+  trip_after=$(trip_config)
+  if [ "$trip_before" != "$trip_after" ]; then
+    # Compare all values in order per key. Only names may reach the terminal.
+    trip_keys=$(printf '%s\\n' "$trip_before" : "$trip_after" | LC_ALL=C awk '
+      /^:$/ { after = 1; next }
+      {
+        for (i = 1; i <= NF; i++) {
+          if ($i == 0) {
+            if (after) now[key] = now[key] value ";"
+            else old[key] = old[key] value ";"
+            keys[key] = 1
+            key = value = ""
+          } else if (value != "" || $i == 10) value = value " " $i
+          else key = key sprintf("%c", $i)
+        }
+      }
+      END {
+        for (k in keys) if (k != "core.bare" && old[k] != now[k]) {
+          # A url, http, https or credential subsection is a URL and may carry a password.
+          n = split(k, part, ".")
+          if (n > 2 && part[1] ~ /^(url|http|https|credential)$/)
+            k = part[1] ".<redacted>." part[n]
+          print k
+        }
+      }' | LC_ALL=C sort | paste -sd ',' -)
+    if [ -n "$trip_keys" ]; then
+      printf '› etymd: config keys changed while the guard ran: %s\\n' "$trip_keys" >&2
+    fi
+  fi
+  # Only a proven fast-forward on the same ref is safe. Git has already named
+  # the commits to push on stdin, so a later commit does not join that push.
+  # A detached HEAD names no branch: two empty names compare equal and prove nothing.
+  if [ -n "$trip_ref" ] && [ "$trip_ref" = "$trip_ref_after" ] &&
+      [ "$trip_head" != "$trip_head_after" ] &&
+      [ -n "$trip_head" ] && [ -n "$trip_head_after" ] &&
+      git merge-base --is-ancestor "$trip_head" "$trip_head_after" 2>/dev/null; then
+    echo "› etymd: HEAD advanced while the guard ran (commits added by an unknown process): $trip_head → $trip_head_after" >&2
+    trip_head=$trip_head_after
+  fi
+  if [ "$trip_bare" != "$trip_bare_after" ] || [ "$trip_ref" != "$trip_ref_after" ] || [ "$trip_head" != "$trip_head_after" ]; then
+    echo "✗ etymd: the repository changed while the guard ran (.githooks/${hook}.local); refusing" >&2
     if [ "$trip_bare" != "$trip_bare_after" ]; then
       echo "  core.bare: '\${trip_bare:-<unset>}' → '\${trip_bare_after:-<unset>}'" >&2
       if [ -n "$trip_bare" ]; then
@@ -474,27 +551,27 @@ function seamTripwireCompare(hook: string): string {
         echo "  restore: git config --file \\"$trip_cfg\\" --unset core.bare" >&2
       fi
     fi
+    if [ "$trip_ref" != "$trip_ref_after" ] || [ "$trip_head" != "$trip_head_after" ]; then
+      echo "  another process may have moved HEAD; inspect git reflog and git status before restoring anything" >&2
+    fi
     if [ "$trip_ref" != "$trip_ref_after" ]; then
       echo "  HEAD names another branch: \${trip_ref:-<detached>} → \${trip_ref_after:-<detached>}" >&2
-      # Both forms rewrite HEAD alone; the index and the files stay as they are.
+      # Never move the new branch back to the old branch's tip.
       if [ -n "$trip_ref" ]; then
         echo "  restore: git symbolic-ref HEAD '$trip_ref'" >&2
-      else
+      elif [ -n "$trip_head" ]; then
+        echo "  this detaches HEAD at $trip_head and leaves every branch tip intact" >&2
         echo "  restore: git update-ref --no-deref HEAD $trip_head" >&2
       fi
-    fi
-    if [ "$trip_head" != "$trip_head_after" ]; then
-      echo "  HEAD moved: \${trip_head:-<unborn>} → \${trip_head_after:-<unborn>}; git reflog holds the history" >&2
-      # Never a reset that rewrites files: this refusal lands in the middle of a commit or a
-      # push, and the staged and unstaged edits it finds are in no reflog. update-ref moves the
-      # branch back and touches nothing else. An unborn branch has no commit to go back to.
-      if [ -n "$trip_head" ]; then
-        echo "  restore: git update-ref HEAD $trip_head" >&2
-        echo "  (after the restores above, if any; it keeps staged and unstaged work — read git status before committing again)" >&2
+    elif [ "$trip_head" != "$trip_head_after" ]; then
+      echo "  HEAD moved: \${trip_head:-<unborn>} → \${trip_head_after:-<unborn>}" >&2
+      # Offer a file-preserving remedy only for a proven rewind, never divergent history.
+      # The third name is the commit HEAD must still be at: git refuses once it moved again.
+      if [ -n "$trip_head" ] && [ -n "$trip_head_after" ] &&
+          git merge-base --is-ancestor "$trip_head_after" "$trip_head" 2>/dev/null; then
+        echo "  if HEAD is still at $trip_head_after, restoring drops no commits and keeps staged and unstaged work" >&2
+        echo "  restore: git update-ref HEAD $trip_head $trip_head_after" >&2
       fi
-    fi
-    if [ "$trip_hash" != "$trip_hash_after" ]; then
-      echo "  the repository config \\"$trip_cfg\\" changed (hash $trip_hash → $trip_hash_after); review it with git config --file \\"$trip_cfg\\" --list" >&2
     fi
     exit 1
   fi`

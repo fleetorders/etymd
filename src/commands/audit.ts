@@ -1,11 +1,12 @@
 import { promises as fs } from "node:fs"
 import path from "node:path"
 
-import { meetsFailOn, parseFailOnTier } from "../engine/finding.js"
+import { lensesThatCouldNotRun, meetsFailOn, parseFailOnTier } from "../engine/finding.js"
 import { runAudit } from "../engine/run.js"
 import { normaliseDecisionOrder } from "../lenses/state-freshness.js"
 import {
   print,
+  renderCouldNotRun,
   renderFindings,
   renderLedgerDiff,
   renderLensCoverage,
@@ -164,7 +165,10 @@ export async function run(opts: AuditOptions): Promise<void> {
     upstreamRemote: opts.upstream,
   })
 
-  if (failOn && meetsFailOn(result.findings, failOn)) {
+  // A gate over findings alone passes a lens that examined nothing: no findings is what an
+  // unchecked tree looks like too. A lens that could not run fails the gate like a finding does.
+  const couldNotRun = lensesThatCouldNotRun(result.reports)
+  if (failOn && (meetsFailOn(result.findings, failOn) || couldNotRun.length)) {
     process.exitCode = 1
   }
 
@@ -206,7 +210,7 @@ export async function run(opts: AuditOptions): Promise<void> {
   renderLensCoverage(result.reports)
 
   section(`Findings ${theme.dim("(ranked: risk → gap → polish, cheapest first)")}`)
-  renderFindings(result.findings)
+  renderFindings(result.findings, couldNotRun.length)
   renderLedgerDiff(result.diff)
 
   const top = result.findings[0]
@@ -216,4 +220,6 @@ export async function run(opts: AuditOptions): Promise<void> {
       `  ${theme.dim("next:")} ${theme.heading(top.claim)}${top.action ? theme.dim(` — ${top.action}`) : ""}`,
     )
   }
+  // Last, never above the findings: this line is what a reader of a long gate output lands on.
+  renderCouldNotRun(couldNotRun, failOn !== undefined)
 }

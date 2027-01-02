@@ -10,7 +10,14 @@ import { ensurePackageScript } from "../core/merge-json.js"
 import { scanProject } from "../core/scan.js"
 import type { ProjectFacts } from "../core/types.js"
 import { git, readText } from "../core/util.js"
-import { isSafeGateCommand, runPrefix } from "../pack/templates.js"
+import {
+  fileOrigin,
+  isSafeGateCommand,
+  runPrefix,
+  shellListsUnread,
+  stampPack,
+} from "../pack/templates.js"
+import { PACK_VERSION } from "../pack/version.js"
 import { print, renderPlan, section } from "../ui/render.js"
 import { glyph, theme } from "../ui/theme.js"
 
@@ -21,6 +28,8 @@ import { glyph, theme } from "../ui/theme.js"
  * completely and runs `vscode:prepublish`, so wiring the npm key into an extension installs a
  * gate that never fires — the worst kind, because the repo looks guarded.
  */
+const PRE_PUSH_HOOK = ".githooks/pre-push"
+const SHELL_DISCOVERY_HOOK = ".githooks/discover-shell-scripts.sh"
 const PUBLISH_GATE_SCRIPT = "scripts/artifact-check.sh"
 const PUBLISH_GATE_VALUE = `./${PUBLISH_GATE_SCRIPT}`
 
@@ -325,6 +334,51 @@ export async function run(opts: GatesOptions): Promise<void> {
     if (ow) overwrite.add(f.path)
   }
 
+  // A hook and the classifier it calls work as a pair: the hook hands the checker the lists the
+  // classifier files, and only two files from one pack agree on their names. Regenerating the
+  // classifier under a kept hand-edited pre-push moves one half on — the new classifier files
+  // scripts under names the kept hook never reads, so they are counted in its heading and
+  // neither checked nor named. So the classifier stays with a kept hook when both come from one
+  // pack, and a pair that cannot be kept whole is named with what the hook will not read.
+  const keptWithHook = new Set<string>()
+  const prePushFile = gateFiles.find((f) => f.path === PRE_PUSH_HOOK)
+  const hookKept = Boolean(prePushFile?.exists) && !overwrite.has(PRE_PUSH_HOOK)
+  const hookText = existingPrePush ?? ""
+  const hookPack = hookKept ? stampPack(hookText) : undefined
+  if (hookPack) {
+    for (const f of gateFiles) {
+      if (f.path !== SHELL_DISCOVERY_HOOK || !overwrite.has(f.path)) continue
+      const onDisk = await readText(path.join(opts.cwd, f.path))
+      if (onDisk !== null && fileOrigin(onDisk) === "pack" && stampPack(onDisk) === hookPack) {
+        overwrite.delete(f.path)
+        keptWithHook.add(f.path)
+      }
+    }
+  }
+  // A kept file never passes through the write that sets its mode, and the hook executes the
+  // classifier: a kept copy without its executable bit is a gate that cannot start its
+  // checker, so the bit is restored where the file stands.
+  const repairedMode = new Set<string>()
+  for (const kept of keptWithHook) {
+    const abs = path.join(opts.cwd, kept)
+    if (!gateFiles.find((f) => f.path === kept)?.executable) continue
+    if ((await fs.stat(abs)).mode & 0o100) continue
+    await fs.chmod(abs, 0o755)
+    repairedMode.add(kept)
+  }
+  const unread = hookKept && keptWithHook.size === 0 ? shellListsUnread(hookText) : []
+  if (unread.length) {
+    print(
+      `  ${glyph.partial} ${theme.warn(`${PRE_PUSH_HOOK} is kept, and ${SHELL_DISCOVERY_HOOK} is not the one it was written with`)}`,
+    )
+    print(
+      `    ${theme.dim(`the kept hook never reads ${unread.join(", ")} — a script filed there is counted in its heading and not checked`)}`,
+    )
+    print(
+      `    ${theme.dim(`overwrite ${PRE_PUSH_HOOK} (run without --yes) so hook and classifier come from one pack`)}`,
+    )
+  }
+
   const result = await applyFiles(opts.cwd, gateFiles, overwrite)
   await git(opts.cwd, ["config", "core.hooksPath", ".githooks"])
 
@@ -332,6 +386,7 @@ export async function run(opts: GatesOptions): Promise<void> {
   for (const w of result.written) print(`  ${glyph.ok} ${theme.dim("wrote")} ${theme.info(w)}`)
   // Say which of the two reasons applied, and name the way out.
   for (const sk of result.skipped) {
+    if (keptWithHook.has(sk)) continue
     const drift = gateFiles.find((f) => f.path === sk)?.drift
     const reason = drift === "edited" ? "kept (edited since generated)" : "kept (no etymd stamp)"
     print(`  ${glyph.bullet} ${theme.dim(reason)} ${theme.dim(sk)}`)
@@ -339,6 +394,19 @@ export async function run(opts: GatesOptions): Promise<void> {
       print(
         `    ${theme.dim("its content differs from what this repo now generates — re-run without --yes to review and overwrite")}`,
       )
+    }
+  }
+  // A classifier kept to match its hook is not a file waiting to be overwritten: say which pack
+  // the pair is at, since the way out is the hook, not this file.
+  for (const kept of keptWithHook) {
+    print(
+      `  ${glyph.partial} ${theme.warn(`kept ${kept} with the kept ${PRE_PUSH_HOOK} — the two work as a pair (pack-v${hookPack})`)}`,
+    )
+    print(
+      `    ${theme.dim(`the installed etymd writes pack-v${PACK_VERSION}; both stay until ${PRE_PUSH_HOOK} is overwritten (run without --yes to review it)`)}`,
+    )
+    if (repairedMode.has(kept)) {
+      print(`    ${theme.dim("it had lost its executable bit; restored, so the hook can run it")}`)
     }
   }
   print(`  ${glyph.ok} ${theme.dim("set")} ${theme.code("core.hooksPath = .githooks")}`)

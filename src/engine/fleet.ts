@@ -9,6 +9,7 @@ import { ETYMD_DIR } from "../core/facts.js"
 import type { FleetEntry, FleetManifest } from "../core/fleet.js"
 import { expandTilde, FLEET_TRUST_VALUES } from "../core/fleet.js"
 import { git, isDirectory, pathExists, readText } from "../core/util.js"
+import { lensesThatCouldNotRun } from "./finding.js"
 import type { Finding, FindingTier, LensKind } from "./finding.js"
 import { readLedger } from "./ledger.js"
 import { MILESTONE_COLUMNS, parseMilestones } from "./milestones.js"
@@ -40,6 +41,13 @@ export interface FleetSweepOptions {
   persistLedgers?: boolean
 }
 
+/** A lens of a member repository that could not run — what its `skipped` report says of itself. */
+export interface FleetLensCouldNotRun {
+  lens: string
+  title: string
+  reason?: string
+}
+
 export interface FleetProjectSweep {
   name: string
   profile: "personal" | "guarded"
@@ -54,6 +62,8 @@ export interface FleetProjectSweep {
   /** Ranked, ledger-quieted findings from this repo's audit. */
   findings: Finding[]
   disclosures: string[]
+  /** Lenses of this repo's audit that could not run: what they check is unchecked, not clean. */
+  couldNotRun: FleetLensCouldNotRun[]
 }
 
 export interface FleetSweepResult {
@@ -888,6 +898,7 @@ async function sweepEntry(
     counts: { risk: 0, gap: 0, polish: 0 },
     findings: [],
     disclosures: [],
+    couldNotRun: [],
   }
   const root = entry.resolvedRoot
   if (!root) {
@@ -942,6 +953,14 @@ async function sweepEntry(
   })
 
   project.findings = result.findings
+  // A lens that examined nothing files no finding, so findings alone cannot show it. The sweep
+  // keeps it per member — for the report's last lines and the `--fail-on` gate (D-018) — through
+  // the audit's own predicate, never a second reading of `skipped`.
+  project.couldNotRun = lensesThatCouldNotRun(result.reports).map(({ lens, title, reason }) => ({
+    lens,
+    title,
+    reason,
+  }))
   if (entry.contract.placement === "none") {
     // The repo-local lens can't see the registry's declaration that instruction files are
     // legitimately absent here — the fleet view honors it, or every sweep re-reports a decision.

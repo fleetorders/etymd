@@ -42,7 +42,8 @@ scan cache where `.etymd` exists — the flag a throwaway checkout wants) ·
 blocks landed out of append order is rewritten with whole blocks moved into id order — no word
 and no id changed, each move reported; the audit then re-runs on the fixed files. A non-decision
 `##` section between D-entries makes the reorder refuse and say why) ·
-`--fail-on <risk|gap|polish>` (exit non-zero at/above the tier — the CI gate) ·
+`--fail-on <risk|gap|polish>` (exit non-zero at/above the tier, or when a lens could not run —
+the CI gate) ·
 `--upstream <remote>` (this repo is a fork of that remote: freshness counts fork-authored commits
 only, and a source comment last written by one of the remote's commits is not checked, because
 the fork inherited it; run `git fetch <remote>` first, an unfetched remote is disclosed and
@@ -209,6 +210,12 @@ The report is one line per project — `name · state-age/staleAfterDays · open
 Flags: `--only <names…>` · `--profile <personal|guarded>` · `--truth` · `--persist-ledgers` ·
 `--json` (schema `fleet-experimental-0.2`) · `--fail-on <tier>`. `--manifest` is required unless
 the cwd holds `registry.json` — deliberately no env var and no global pointer.
+
+With `--fail-on <tier>` the sweep exits non-zero when a finding sits at or above the tier, and also
+when any member repository has a lens that could not run (D-018): a lens that examined nothing
+files no finding, so findings alone cannot show it. The report's last lines name the member, the
+lens and the reason, and `--json` carries them per project as `couldNotRun`. A sweep without the
+flag keeps exiting 0.
 
 Walkthrough of the pieces:
 

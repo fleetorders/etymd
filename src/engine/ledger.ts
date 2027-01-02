@@ -132,6 +132,7 @@ export function reconcileLedger(
   findings: Finding[],
   now = new Date().toISOString(),
   outOfScope: string[] = [],
+  skippedLenses: string[] = [],
 ): {
   ledger: Ledger
   diff: LedgerDiff
@@ -206,6 +207,12 @@ export function reconcileLedger(
 
   for (const prev of ledger.entries) {
     if (seen.has(prev.id)) continue
+    if (skippedLenses.some((lens) => prev.id.startsWith(`${lens}/`))) {
+      // The lens that filed it could not run: unexamined, not fixed. Held as it was.
+      diff.outOfScope.push(prev)
+      entries.push(prev)
+      continue
+    }
     if (outOfScope.length && belongsToAny(prev.id, outOfScope)) {
       // Unexamined, not fixed: hold the entry exactly as it was (lastSeen untouched, so the
       // record still says when it was last actually looked at).

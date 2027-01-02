@@ -1,7 +1,6 @@
 import pc from "picocolors"
 
-// A small, consistent palette so every command reads as one tool. picocolors auto-disables
-// colour when output is not a TTY (piped/CI), so callers never branch on that.
+// Let picocolors choose colour support centrally. CI can enable it even on a pipe.
 export const theme = {
   brand: (s: string) => pc.magenta(pc.bold(s)),
   heading: (s: string) => pc.bold(s),

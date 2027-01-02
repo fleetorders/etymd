@@ -36,6 +36,7 @@ import {
 import {
   print,
   renderFindings,
+  renderFleetCouldNotRun,
   renderFleetNotes,
   renderFleetRows,
   section,
@@ -116,9 +117,14 @@ async function readLastSweep(
   return { record: rec as LastSweepRecord }
 }
 
-function failOnExit(failOn: string | undefined, findings: Finding[]): void {
+/** The sweep's gate: a finding at or above the tier, or a member repository's lens that could not run. */
+function failOnExit(
+  failOn: string | undefined,
+  findings: Finding[],
+  lensCouldNotRun: boolean,
+): void {
   if (failOn === undefined) return
-  if (meetsFailOn(findings, parseFailOnTier(failOn))) process.exitCode = 1
+  if (meetsFailOn(findings, parseFailOnTier(failOn)) || lensCouldNotRun) process.exitCode = 1
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -152,23 +158,36 @@ export async function sweep(opts: FleetSweepCmdOptions): Promise<void> {
 
   const lastPath = path.join(manifest.dir, LAST_SWEEP_FILE)
   const { record: previous, note: baselineNote } = await readLastSweep(lastPath)
-  const previousIds = (name: string) => new Set((previous?.projects[name] ?? []).map((e) => e.id))
   const previousWallIds = new Set((previous?.wall ?? []).map((e) => e.id))
 
   const allFindings = [...result.projects.flatMap((p) => p.findings), ...result.wall]
-  failOnExit(opts.failOn, allFindings)
+  // The audit's rule (D-017), a level up: a lens that examined nothing files no finding, so a
+  // gate over findings alone passes a member repository that no lens looked at (D-018).
+  failOnExit(
+    opts.failOn,
+    allFindings,
+    result.projects.some((p) => p.couldNotRun.length > 0),
+  )
 
   // A filtered sweep must not move the delta baseline — the next full sweep would misreport
   // everything it skipped as new/resolved (the ledger's partial-run rule, applied to deltas).
   const fullSweep = !opts.only && !opts.profile && !opts.truth
 
   const delta: Record<string, { new: string[]; resolved: string[] }> = {}
+  // What the last sweep recorded for a member's lens that could not run this time.
+  const held: Record<string, NonNullable<typeof previous>["projects"][string]> = {}
   for (const p of result.projects) {
-    const prev = previousIds(p.name)
+    const lastSweep = previous?.projects[p.name] ?? []
+    const prev = new Set(lastSweep.map((e) => e.id))
     const current = new Set(p.findings.map((f) => f.id))
+    // A lens that could not run examined nothing: its findings are missing tonight, not
+    // fixed. The last sweep's record of them stays in the baseline, or they read as resolved
+    // tonight and as new the next time the lens runs.
+    const unexamined = (id: string) => p.couldNotRun.some((c) => id.startsWith(`${c.lens}/`))
+    held[p.name] = lastSweep.filter((e) => !current.has(e.id) && unexamined(e.id))
     delta[p.name] = {
       new: [...current].filter((id) => !prev.has(id)),
-      resolved: [...prev].filter((id) => !current.has(id)),
+      resolved: [...prev].filter((id) => !current.has(id) && !unexamined(id)),
     }
   }
   const wallNew = result.wall.filter((f) => !previousWallIds.has(f.id)).map((f) => f.id)
@@ -188,7 +207,7 @@ export async function sweep(opts: FleetSweepCmdOptions): Promise<void> {
   } else {
     if (autoNote) print(`  ${theme.dim(`◦ ${autoNote}`)}`)
     if (baselineNote) print(`  ${theme.dim(`◦ ${baselineNote}`)}`)
-    renderSweep(result, previous, delta, wallNew)
+    renderSweep(result, previous, delta, wallNew, opts.failOn !== undefined)
   }
 
   if (fullSweep) {
@@ -196,7 +215,10 @@ export async function sweep(opts: FleetSweepCmdOptions): Promise<void> {
       schema: FLEET_JSON_SCHEMA,
       sweptAt: result.sweptAt,
       projects: Object.fromEntries(
-        result.projects.map((p) => [p.name, p.findings.map((f) => ({ id: f.id, tier: f.tier }))]),
+        result.projects.map((p) => [
+          p.name,
+          [...p.findings.map((f) => ({ id: f.id, tier: f.tier })), ...(held[p.name] ?? [])],
+        ]),
       ),
       wall: result.wall.map((f) => ({ id: f.id, tier: f.tier })),
     }
@@ -216,6 +238,7 @@ function renderSweep(
   previous: LastSweepRecord | null,
   delta: Record<string, { new: string[]; resolved: string[] }>,
   wallNew: string[],
+  gated: boolean,
 ): void {
   section(
     `Fleet sweep ${theme.dim(`· ${path.basename(result.manifest)} · ${result.projects.length} project(s) · schema ${result.schema}`)}`,
@@ -233,6 +256,7 @@ function renderSweep(
       counts: p.counts,
       delta: deltaStr,
       note: p.unresolved,
+      unchecked: p.couldNotRun.length,
     }
   })
   renderFleetRows(rows)
@@ -277,6 +301,8 @@ function renderSweep(
       `  ${theme.dim(`out of scope (not audited, named above): ${result.outOfScope.join(", ")}`)}`,
     )
   }
+  // Last on purpose: a gate's tail is what gets read, and the exit status is judged beside it.
+  renderFleetCouldNotRun(result.projects, gated)
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -335,6 +335,155 @@ describe.skipIf(!existsSync(CLI))(
       ).toBe("b.txt\n")
     })
 
+    // Both sides wait for a signal so the second git runs strictly inside the guard's lifetime.
+    async function duringPush(
+      change: () => Promise<void>,
+      guard = ":",
+      prepare?: () => Promise<void>,
+    ) {
+      await baseRepo()
+      await write("tracked.txt", "tip\n")
+      await commitAll("chore: tip")
+      await gates()
+      const tip = await revParse("HEAD")
+      await prepare?.()
+      await write(
+        ".githooks/pre-push.local",
+        `#!/bin/sh
+: > ready
+tries=0
+while [ ! -f resume ]; do
+  tries=$((tries+1))
+  [ "$tries" -lt 600 ] || exit 1
+  sleep 0.1
+done
+${guard}
+`,
+      )
+      await fs.chmod(path.join(dir, ".githooks", "pre-push.local"), 0o755)
+      const push = runPrePush(await stubEnv(), update("main", tip, ZERO)).then(
+        ({ stderr }) => ({ code: 0, stderr }),
+        (e: { code: number; stderr: string }) => ({ code: e.code, stderr: e.stderr }),
+      )
+      try {
+        await pExecFile("sh", ["-c", "until [ -f ready ]; do sleep 0.1; done"], {
+          cwd: dir,
+          timeout: 30_000,
+        })
+        await change()
+      } finally {
+        await write("resume", "")
+        await push
+      }
+      return { tip, ...(await push) }
+    }
+
+    it("allows another commit during pre-push with a single notice and no rollback", async () => {
+      const { code, stderr, tip } = await duringPush(async () => {
+        await pExecFile("git", ["commit", "--allow-empty", "-m", "test: concurrent"], {
+          cwd: dir,
+          env: GIT_ENV,
+        })
+      })
+      expect(code).toBe(0)
+      expect(await revParse("HEAD^")).toBe(tip)
+      expect(stderr.split("\n").filter((line) => line.includes("HEAD"))).toEqual([
+        expect.stringContaining("commits added"),
+      ])
+      expect(stderr).not.toContain("update-ref")
+    })
+
+    it("names changed config keys during pre-push without printing values", async () => {
+      const { code, stderr } = await duringPush(async () => {
+        await pExecFile("git", ["config", "branch.side.remote", "origin\nprivate=value"], {
+          cwd: dir,
+        })
+        await pExecFile("git", ["config", "branch.side.merge", "refs/heads/topic"], { cwd: dir })
+      })
+      expect(code).toBe(0)
+      expect(stderr).toMatch(/config.*branch\.side\.merge.*branch\.side\.remote/)
+      expect(stderr).not.toMatch(/private|refs\/heads\/topic|core\.bare/)
+    })
+
+    it("redacts a changed config key whose subsection is a URL, during pre-push", async () => {
+      // A Git URL rewrite keeps its credentials in the key itself, so naming the key is
+      // printing the password. The section and the setting stay; the URL does not.
+      const { code, stderr } = await duringPush(async () => {
+        await pExecFile(
+          "git",
+          [
+            "config",
+            "url.https://reader:dusk-harbor-7f3a@example.invalid/.insteadOf",
+            "git@example.invalid:",
+          ],
+          { cwd: dir },
+        )
+      })
+      expect(code).toBe(0)
+      expect(stderr).toMatch(/config keys changed.*url\.<redacted>\.insteadof/)
+      expect(stderr).not.toContain("dusk-harbor-7f3a")
+    })
+
+    it("refuses a concurrent core.bare change during pre-push and names its remedy", async () => {
+      const { code, stderr } = await duringPush(async () => {
+        await pExecFile("git", ["config", "core.bare", "true"], { cwd: dir })
+      })
+      expect(code).toBe(1)
+      expect(stderr).toContain("changed while the guard ran")
+      expect(stderr).toMatch(/restore: git config --file .* core.bare false/)
+    })
+
+    it("refuses a detached HEAD moved to one of its descendants during pre-push", async () => {
+      // A detached HEAD names no branch. Two empty names compare equal, so without the
+      // branch the ancestor test says nothing about where the checkout went.
+      const { code, stderr } = await duringPush(
+        async () => {
+          await pExecFile("git", ["checkout", "-q", "--detach", "ahead"], { cwd: dir })
+        },
+        ":",
+        async () => {
+          await pExecFile("git", ["checkout", "-q", "-b", "ahead"], { cwd: dir, env: GIT_ENV })
+          await pExecFile("git", ["commit", "--allow-empty", "-m", "test: ahead"], {
+            cwd: dir,
+            env: GIT_ENV,
+          })
+          await pExecFile("git", ["checkout", "-q", "--detach", "main"], {
+            cwd: dir,
+            env: GIT_ENV,
+          })
+        },
+      )
+      expect(code).toBe(1)
+      expect(stderr).toContain("changed while the guard ran")
+      expect(stderr).toContain("HEAD moved")
+      expect(stderr).not.toContain("HEAD advanced")
+      expect(stderr).not.toContain("update-ref")
+    })
+
+    it("refuses a rewritten tip during pre-push without suggesting its removal", async () => {
+      const { code, stderr } = await duringPush(async () => {
+        await pExecFile("git", ["commit", "--amend", "-m", "test: replacement"], {
+          cwd: dir,
+          env: GIT_ENV,
+        })
+      })
+      expect(code).toBe(1)
+      expect(stderr).toContain("HEAD moved")
+      expect(stderr).toContain("another process")
+      expect(stderr).not.toContain("update-ref")
+    })
+
+    it("refuses a rewind during pre-push without assigning blame", async () => {
+      const { code, stderr } = await duringPush(async () => {
+        await pExecFile("git", ["config", "branch.side.remote", "origin"], { cwd: dir })
+      }, "git reset --soft HEAD^")
+      expect(code).toBe(1)
+      expect(stderr).toContain("changed while the guard ran")
+      expect(stderr).toContain("another process")
+      expect(stderr).toContain("restoring drops no commits")
+      expect(stderr).not.toContain(".local changed")
+    })
+
     it("PINNED: a seam that rewrites the repository is refused, naming the change and the remedy", async () => {
       // The scrub covers the known vector; the tripwire covers every other one, whatever the
       // cause. A seam that flips core.bare on purpose exits 0 — its own checks "passed" — and
@@ -356,7 +505,7 @@ describe.skipIf(!existsSync(CLI))(
         refusal = { code: err.code, stderr: err.stderr ?? "" }
       }
       expect(refusal?.code).toBe(1)
-      expect(refusal?.stderr).toContain("changed the repository itself")
+      expect(refusal?.stderr).toContain("changed while the guard ran")
       expect(refusal?.stderr).toContain("core.bare: 'false' → 'true'")
       // The refusal names the remedy in the form that still runs once the repo reads bare.
       // git resolves the physical path (/var → /private/var on macOS), so the assertion reads
@@ -396,7 +545,7 @@ describe.skipIf(!existsSync(CLI))(
         "#!/bin/sh\ngit branch other && git symbolic-ref HEAD refs/heads/other\n",
       )
       expect(refusal.code).toBe(1)
-      expect(refusal.stderr).toContain("changed the repository itself")
+      expect(refusal.stderr).toContain("changed while the guard ran")
       expect(refusal.stderr).toContain(`${before} → refs/heads/other`)
       expect(await revParse("refs/heads/other")).toBe(tip)
       const remedy = refusal.stderr.match(/restore: (git symbolic-ref .+)/)?.[1] ?? ""
@@ -437,6 +586,7 @@ describe.skipIf(!existsSync(CLI))(
       await pExecFile("git", ["add", "staged.txt"], { cwd: dir })
       await write("tracked.txt", "one\nunstaged edit\n")
       const tip = await revParse("HEAD")
+      const rewound = await revParse("HEAD~1")
       const refusal = await commitThroughSeam(
         '#!/bin/sh\ngit update-ref HEAD "$(git rev-parse HEAD~1)"\n',
       )
@@ -444,12 +594,40 @@ describe.skipIf(!existsSync(CLI))(
       expect(refusal.stderr).toContain("HEAD moved")
       expect(refusal.stderr).not.toContain("--hard")
       const remedy = refusal.stderr.match(/restore: (git update-ref .+)/)?.[1] ?? ""
-      expect(remedy).toBe(`git update-ref HEAD ${tip}`)
+      expect(remedy).toBe(`git update-ref HEAD ${tip} ${rewound}`)
       await pExecFile("sh", ["-c", remedy], { cwd: dir })
       expect(await revParse("HEAD")).toBe(tip)
       expect(await fs.readFile(path.join(dir, "tracked.txt"), "utf8")).toBe("one\nunstaged edit\n")
       const staged = await pExecFile("git", ["diff", "--cached", "--name-only"], { cwd: dir })
       expect(staged.stdout.trim()).toBe("staged.txt")
+    })
+
+    it("the rewind remedy stops when a commit landed before anyone ran it", async () => {
+      // The remedy arrives in scrollback and runs minutes later. Without the commit it
+      // expects HEAD to be at, it would quietly drop whatever was committed in between.
+      await baseRepo()
+      await write("tracked.txt", "one\n")
+      await commitAll("chore: tracked")
+      await gates()
+      await write("staged.txt", "staged\n")
+      await pExecFile("git", ["add", "staged.txt"], { cwd: dir })
+      const tip = await revParse("HEAD")
+      const rewound = await revParse("HEAD~1")
+      const refusal = await commitThroughSeam(
+        '#!/bin/sh\ngit update-ref HEAD "$(git rev-parse HEAD~1)"\n',
+      )
+      expect(refusal.code).toBe(1)
+      const remedy = refusal.stderr.match(/restore: (git update-ref .+)/)?.[1] ?? ""
+      expect(remedy).toBe(`git update-ref HEAD ${tip} ${rewound}`)
+      await fs.rm(path.join(dir, ".githooks", "pre-commit.local"))
+      await write("later.txt", "later\n")
+      await commitAll("chore: later")
+      const later = await revParse("HEAD")
+      await expect(pExecFile("sh", ["-c", remedy], { cwd: dir })).rejects.toMatchObject({
+        code: 128,
+        stderr: expect.stringContaining("but expected"),
+      })
+      expect(await revParse("HEAD")).toBe(later)
     })
   },
 )
@@ -796,6 +974,111 @@ exit 23
       expect(hook).toContain(`"$discover" ${mode}`)
       expect(classifier).toContain(mode)
     }
+  })
+
+  /** A kept pre-push of an older pack, beside the classifier of that same pack.
+   *
+   * The pair `gates` just wrote is re-stamped as pack 28: the hook loses every line a later
+   * pack added for its own lists and gains a hand-written step (so its digest no longer
+   * proves it), while the classifier keeps a proof-valid stamp of that pack. Nothing here runs
+   * the hook; `gates` reads both as text. */
+  async function olderPair(): Promise<{ hook: string; classifier: string; out: string }> {
+    await baseRepo()
+    await write("tool/run.sh", "#!/bin/sh\necho ok\n")
+    await pExecFile("git", ["add", "."], { cwd: dir })
+    await gates()
+    const hookPath = path.join(dir, ".githooks", "pre-push")
+    const classifierPath = path.join(dir, ".githooks", "discover-shell-scripts.sh")
+    const [hook, classifier] = await Promise.all([
+      fs.readFile(hookPath, "utf8"),
+      fs.readFile(classifierPath, "utf8"),
+    ])
+    const olderHook = hook
+      .split("\n")
+      .filter(
+        (line) =>
+          !/^# etymd:generated /.test(line) &&
+          !/scripts-env-|scripts-ksh|ksh-alias-count/.test(line),
+      )
+      .join("\n")
+    const body = classifier.slice(0, classifier.lastIndexOf("# etymd:generated"))
+    const olderClassifier = `${body}# etymd:generated pack-v28 ${createHash("sha256").update(body).digest("hex").slice(0, 16)}\n`
+    await fs.writeFile(
+      hookPath,
+      `${olderHook}# a step this repository added by hand\n# etymd:generated pack-v28 0000000000000000\n`,
+    )
+    await fs.writeFile(classifierPath, olderClassifier)
+    return { hook: hookPath, classifier: classifierPath, out: olderClassifier }
+  }
+
+  it("keeps the classifier with a kept pre-push when both come from one pack", async () => {
+    // The hook hands the checker the lists the classifier files, and only two files from one
+    // pack agree on their names. A regeneration that replaced the classifier under a kept hook
+    // filed scripts under names that hook never reads: counted in its heading, never checked,
+    // never named. The pair stays together instead.
+    const { classifier, out: older } = await olderPair()
+
+    const stdout = await gates()
+
+    expect(await fs.readFile(classifier, "utf8")).toBe(older)
+    expect(stdout).toContain(
+      "kept .githooks/discover-shell-scripts.sh with the kept .githooks/pre-push",
+    )
+  })
+
+  it("restores the executable bit on a classifier it keeps", async () => {
+    // A kept file never passes through the write that sets its mode. The hook executes the
+    // classifier, so a kept copy without the bit is a gate that cannot start its checker.
+    const { classifier } = await olderPair()
+    await fs.chmod(classifier, 0o644)
+
+    const stdout = await gates()
+
+    expect((await fs.stat(classifier)).mode & 0o100).toBe(0o100)
+    expect(stdout).toContain("executable bit")
+  })
+
+  it("names the lists a kept pre-push never reads when the pair cannot be kept whole", async () => {
+    // No classifier of the kept hook's pack on disk: the installed one has to be written, so
+    // the run says what the kept hook will not read, rather than leaving a gate that counts.
+    const { classifier } = await olderPair()
+    await fs.unlink(classifier)
+
+    const stdout = await gates()
+
+    expect(stdout).toContain("never reads scripts-ksh, scripts-env-")
+    expect(stdout).toContain("not checked")
+    expect(await fs.readFile(classifier, "utf8")).toContain("pack-v")
+  })
+
+  it("names a list the kept pre-push only creates and never hands to the checker", async () => {
+    // The failure being fixed: any mention of a list path counted as reading it. A hook that
+    // truncates every list and then never passes one to the checker was called whole, so a
+    // script the classifier filed there was counted and never checked, with no line said.
+    await baseRepo()
+    await write("tool/run.sh", "#!/bin/sh\necho ok\n")
+    await pExecFile("git", ["add", "."], { cwd: dir })
+    await gates()
+    const hookPath = path.join(dir, ".githooks", "pre-push")
+    const whole = await fs.readFile(hookPath, "utf8")
+    expect(whole).toContain(': > "$shellcheck_tmp/scripts-ksh"')
+    const edited = whole
+      .split("\n")
+      .filter(
+        (line) =>
+          !line.includes('sc_run "$shellcheck_tmp/scripts-ksh"') &&
+          !/^# etymd:generated /.test(line),
+      )
+      .join("\n")
+    await fs.writeFile(
+      hookPath,
+      `${edited}# a step this repository added by hand\n# etymd:generated pack-v28 0000000000000000\n`,
+    )
+    await fs.unlink(path.join(dir, ".githooks", "discover-shell-scripts.sh"))
+
+    const stdout = await gates()
+
+    expect(stdout).toContain("never reads scripts-ksh — ")
   })
 
   // Merge 2026-10-02: the branch's "repointing a symlink classifies the bytes the link now

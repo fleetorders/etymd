@@ -145,7 +145,9 @@ export async function runAudit(root: string, opts: AuditOptions = {}): Promise<A
   const previous = await readLedger(ledgerRoot)
   // Files no lens looked at this run must not have their tracked findings closed as fixed.
   const outOfScope = reports.flatMap((r) => r.outOfScope ?? [])
-  const { ledger, diff } = reconcileLedger(previous, all, undefined, outOfScope)
+  // A lens that could not run examined nothing: what it filed before is unexamined, not fixed.
+  const skippedLenses = reports.flatMap((r) => (r.status === "skipped" ? [r.lens] : []))
+  const { ledger, diff } = reconcileLedger(previous, all, undefined, outOfScope, skippedLenses)
   // A partial run (kind or lens filter) must not mark unexamined findings resolved — only persist
   // the reconciliation when every lens ran AND no kind filter excluded any findings.
   const fullRun = !opts.kind && !opts.lensIds
